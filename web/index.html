@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b0e14" />
+  <meta name="theme-color" content="#111621" />
   <title>paper-kite — Virtual Trading Terminal</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=2" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -64,6 +64,11 @@
             <div class="pm-row"><span>Provider</span><span id="pm-provider">Pocket ID</span></div>
             <div class="pm-row"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
             <div class="pm-row"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
+          </div>
+          <div class="pm-prefs">
+            <button type="button" class="pm-item" id="pm-hints"><span>💡 Hints</span><span class="pm-state" id="pm-hints-state">On</span></button>
+            <button type="button" class="pm-item" id="pm-guide"><span>? Beginner Guide</span><span class="pm-state">Open</span></button>
+            <button type="button" class="pm-item" id="pm-theme"><span id="pm-theme-label">☀ Light Mode</span><span class="pm-state" id="pm-theme-state">Dark</span></button>
           </div>
           <div class="pm-actions">
             <a class="pm-logout" href="/auth/logout" role="menuitem">Sign out</a>
@@ -398,6 +403,6 @@
     </button>
   </nav>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=2"></script>
 </body>
 </html>

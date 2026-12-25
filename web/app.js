@@ -30,6 +30,8 @@ function setMobileView(view) {
     });
   }
   if (isMobileLayout()) {
+    const ws = document.querySelector(".workspace");
+    if (ws) ws.scrollTop = 0;
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 }
@@ -596,21 +598,39 @@ const guideModal = $("guide-modal");
 $("btn-guide").addEventListener("click", () => guideModal.classList.remove("hidden"));
 $("guide-close").addEventListener("click", () => guideModal.classList.add("hidden"));
 
+function closeProfileMenu() {
+  profileMenu.classList.add("hidden");
+  profileBtn.setAttribute("aria-expanded", "false");
+}
+
 // Global hints toggle (persisted in localStorage, ON by default for learners)
 const hintsBtn = $("btn-hints");
+const pmHints = $("pm-hints");
+const pmHintsState = $("pm-hints-state");
 function applyHints(enabled) {
   document.documentElement.setAttribute("data-hints", enabled ? "on" : "off");
   hintsBtn.classList.toggle("active", enabled);
   hintsBtn.innerHTML = `<span class="btn-ico">💡</span><span class="btn-text"> Hints: ${enabled ? "On" : "Off"}</span>`;
+  if (pmHintsState) pmHintsState.textContent = enabled ? "On" : "Off";
   try { localStorage.setItem("paper_kite_hints", enabled ? "on" : "off"); } catch {}
 }
 let hintsEnabled = true;
 try { hintsEnabled = localStorage.getItem("paper_kite_hints") !== "off"; } catch {}
 applyHints(hintsEnabled);
-hintsBtn.addEventListener("click", () => {
+function toggleHints() {
   hintsEnabled = !hintsEnabled;
   applyHints(hintsEnabled);
-});
+}
+hintsBtn.addEventListener("click", toggleHints);
+if (pmHints) pmHints.addEventListener("click", toggleHints);
+
+const pmGuide = $("pm-guide");
+if (pmGuide) {
+  pmGuide.addEventListener("click", () => {
+    closeProfileMenu();
+    guideModal.classList.remove("hidden");
+  });
+}
 guideModal.addEventListener("click", (e) => {
   if (e.target === guideModal) guideModal.classList.add("hidden");
 });
@@ -622,13 +642,17 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-$("btn-theme").addEventListener("click", () => {
+function toggleTheme() {
   const html = document.documentElement;
   const next = html.getAttribute("data-theme") === "light" ? "dark" : "light";
   html.setAttribute("data-theme", next);
   const themeMeta = document.querySelector('meta[name="theme-color"]');
-  if (themeMeta) themeMeta.setAttribute("content", next === "light" ? "#f3f5f9" : "#0b0e14");
+  if (themeMeta) themeMeta.setAttribute("content", next === "light" ? "#ffffff" : "#111621");
   $("btn-theme").textContent = next === "light" ? "☾" : "☀";
+  const pmThemeLabel = $("pm-theme-label");
+  const pmThemeState = $("pm-theme-state");
+  if (pmThemeLabel) pmThemeLabel.textContent = next === "light" ? "☾ Dark Mode" : "☀ Light Mode";
+  if (pmThemeState) pmThemeState.textContent = next === "light" ? "Light" : "Dark";
   if (state.chart) {
     const isLight = next === "light";
     state.chart.applyOptions({
@@ -641,7 +665,10 @@ $("btn-theme").addEventListener("click", () => {
       timeScale: { borderColor: isLight ? "#e2e8f0" : "#232c3f" },
     });
   }
-});
+}
+$("btn-theme").addEventListener("click", toggleTheme);
+const pmTheme = $("pm-theme");
+if (pmTheme) pmTheme.addEventListener("click", toggleTheme);
 
 $("btn-reset").addEventListener("click", async () => {
   const cash = parseFloat($("reset-cash").value || "100000");

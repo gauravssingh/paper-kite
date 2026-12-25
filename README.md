@@ -39,6 +39,7 @@ New to investing? Start with [STARTER_GUIDE.md](STARTER_GUIDE.md).
   - **Performance & P&L Hero Strip**, Holdings with weight & P&L pills, Trade History, Win Rate, and Account Reset
   - Built-in **`? Guide`** modal and **`Hints: On / Off`** toggle for beginners
 - **CLI (`./paper.py`)** sharing the same local `paper_ledger.json` as the web UI
+- **MCP Server (`mcp_server.py`)** exposing full read/write paper-trading tools, resources, and prompts to LLMs (Claude Desktop, Antigravity, Cursor, Claude Code) over `stdio` or `streamable-http`
 - **Optional OIDC / Pocket ID SSO** (`oidc.py`): Authorization Code + PKCE (`S256`), HMAC-signed session cookies, JWKS signature verification, group & email allowlist gating, and `/api/me` profile dropdown (with `/healthz` kept public)
 
 ---
@@ -122,10 +123,55 @@ Auth is **disabled by default** for local loopback use. To enable OIDC, place th
 
 ---
 
+## MCP Server (Connect to LLMs)
+
+`mcp_server.py` exposes the full `paper-kite` simulator via the Model Context Protocol (`stdio` by default, or `--transport streamable-http`). It shares `paper_ledger.json` with the web UI and CLI, and enforces the same **read-only Kite CLI** safety guarantee.
+
+### Tools
+| Tool | Description |
+| --- | --- |
+| `get_portfolio_state` | Full summary KPIs, holdings with weights/P&L, win rate, and watchlist quotes |
+| `get_quotes` | Live NSE/BSE quote snapshots (LTP, OHLC, prev close, change, circuits, volume) |
+| `get_ltp` | Fast last-traded price lookup |
+| `get_historical_candles` | Historical OHLCV candles (`5minute`, `15minute`, `60minute`, `day`) |
+| `estimate_charges` | Exact Zerodha CNC charge breakdown before trading |
+| `place_paper_order` | Simulate a CNC `BUY` or `SELL` order (Market or custom limit price + note) |
+| `get_trade_history` | Filterable trade journal (newest first) |
+| `get_watchlist` | Current watchlist with live quotes |
+| `manage_watchlist` | Add or remove symbols (`add` / `remove`) |
+| `reset_paper_account` | Reset virtual ledger (requires `confirm=True`) |
+
+### Resources & Prompts
+- **Resources:** `paper-kite://portfolio`, `paper-kite://trades`, `paper-kite://watchlist`
+- **Prompts:** `portfolio_review`, `trade_checklist`
+
+### Client Config (`stdio`)
+Add this to your MCP client config (Claude Desktop, Antigravity, Cursor, etc.):
+```json
+{
+  "mcpServers": {
+    "paper-kite": {
+      "command": "/Users/gauravsingh/projects/paper-kite/.venv/bin/python",
+      "args": ["/Users/gauravsingh/projects/paper-kite/mcp_server.py"],
+      "env": {
+        "PATH": "/Users/gauravsingh/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}
+```
+
+### Optional Streamable HTTP Transport
+```bash
+.venv/bin/python mcp_server.py --transport streamable-http --host 127.0.0.1 --port 8796
+```
+
+---
+
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -v tests/test_oidc.py
+.venv/bin/python -m pytest -v
 ```
 
 ---
@@ -136,6 +182,7 @@ Auth is **disabled by default** for local loopback use. To enable OIDC, place th
 paper-kite/
 ├── paper.py           # CLI paper-trading engine & ledger management
 ├── server.py          # Local HTTP API & static web server
+├── mcp_server.py      # MCP server (stdio / streamable-http) for LLMs
 ├── oidc.py            # Optional OIDC (Pocket ID) PKCE client & session helpers
 ├── web/
 │   ├── index.html     # Dashboard layout (desktop + mobile)

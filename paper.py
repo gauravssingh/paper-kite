@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Local paper-trading simulator powered by read-only Zerodha Kite CLI data.
+
+SAFETY: This script ONLY invokes read-only `kite` subcommands:
+  - `kite market quote`
+  - `kite market ltp`
+  - `kite margins charges`
+It can never place, modify, or cancel real orders on your Zerodha account.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+LEDGER_PATH = Path(os.environ.get("PAPER_LEDGER", Path(__file__).parent / "paper_ledger.json"))
+DEFAULT_CASH = 100_000.0
+
+
+def normalize_symbol(symbol: str) -> str:
+    s = symbol.strip().upper()
+    if ":" not in s:
+        return f"NSE:{s}"
+    return s
+
+
+def split_symbol(symbol: str) -> tuple[str, str]:
+    norm = normalize_symbol(symbol)
+    exchange, tradingsymbol = norm.split(":", 1)
+    return exchange, tradingsymbol
+
+
+def run_kite_json(args: list[str]) -> Any:
+    """Invoke a read-only kite CLI command and parse its JSON output."""
+    cmd = ["kite", *args, "--json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        sys.exit("error: `kite` CLI not found on PATH. Install it first.")
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()
+        sys.exit(f"error: kite command failed ({' '.join(cmd)}): {msg}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"error: could not parse kite JSON output: {exc}\n{proc.stdout}")
+
+
+def fetch_ltps(symbols: list[str]) -> dict[str, float]:
+    if not symbols:
+        return {}
+    norm = [normalize_symbol(s) for s in symbols]
+    data = run_kite_json(["market", "ltp", *norm])
+    result: dict[str, float] = {}
+    for s in norm:
+        entry = data.get(s)
+        if not entry or "last_price" not in entry:
+            sys.exit(f"error: no LTP returned for {s}. Check the symbol (e.g., NSE:INFY).")
+        result[s] = float(entry["last_price"])
+    return result
+
+
+def fetch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
+    norm = [normalize_symbol(s) for s in symbols]
+    return run_kite_json(["market", "quote", *norm])
+
+
+def fetch_charges(symbol: str, side: str, qty: int, price: float) -> dict[str, Any]:
+    exchange, tradingsymbol = split_symbol(symbol)
+    order_obj = {
+        "order_id": "paper-1",
+        "exchange": exchange,
+        "tradingsymbol": tradingsymbol,
+        "transaction_type": side.upper(),
+        "variety": "regular",
+        "product": "CNC",
+        "order_type": "MARKET",
+        "quantity": qty,
+        "average_price": round(price, 4),
+    }
+    data = run_kite_json(["margins", "charges", "--order", json.dumps(order_obj)])
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0].get("charges", {})
+    return {}
+
+
+def default_ledger(starting_cash: float) -> dict[str, Any]:
+    return {
+        "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "starting_cash": round(starting_cash, 2),
+        "cash": round(starting_cash, 2),
+        "realized_pnl": 0.0,
+        "total_charges": 0.0,
+        "holdings": {},
+        "trades": [],
+    }
+
+
+def load_ledger() -> dict[str, Any]:
+    if not LEDGER_PATH.exists():
+        ledger = default_ledger(DEFAULT_CASH)
+        save_ledger(ledger)
+        print(f"Initialized new paper account with ₹{DEFAULT_CASH:,.2f} at {LEDGER_PATH}")
+        return ledger
+    with LEDGER_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_ledger(ledger: dict[str, Any]) -> None:
+    LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LEDGER_PATH.open("w", encoding="utf-8") as f:
+        json.dump(ledger, f, indent=2)
+
+
+def fmt_inr(value: float) -> str:
+    sign = "-" if value < 0 else ""
+    return f"{sign}₹{abs(value):,.2f}"
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    if LEDGER_PATH.exists() and not args.force:
+        sys.exit(
+            f"Ledger already exists at {LEDGER_PATH}. "
+            "Use `paper.py reset --yes` to wipe it and start fresh."
+        )
+    if args.cash <= 0:
+        sys.exit("error: starting cash must be > 0")
+    ledger = default_ledger(args.cash)
+    save_ledger(ledger)
+    print(f"Paper account initialized at {LEDGER_PATH} with {fmt_inr(ledger['starting_cash'])}.")
+
+
+def cmd_reset(args: argparse.Namespace) -> None:
+    if not args.yes:
+        sys.exit("error: pass --yes to confirm resetting your paper trading ledger.")
+    if args.cash <= 0:
+        sys.exit("error: starting cash must be > 0")
+    ledger = default_ledger(args.cash)
+    save_ledger(ledger)
+    print(f"Paper account reset at {LEDGER_PATH} with {fmt_inr(ledger['starting_cash'])}.")
+
+
+def cmd_quote(args: argparse.Namespace) -> None:
+    data = fetch_quotes(args.symbols)
+    print(f"{'SYMBOL':<16} {'LTP':>12} {'OPEN':>12} {'HIGH':>12} {'LOW':>12} {'PREV CLOSE':>12} {'LAST TRADE'}")
+    print("-" * 102)
+    for sym in [normalize_symbol(s) for s in args.symbols]:
+        q = data.get(sym)
+        if not q:
+            print(f"{sym:<16} (not found)")
+            continue
+        ohlc = q.get("ohlc", {})
+        print(
+            f"{sym:<16} "
+            f"{q.get('last_price', 0):>12,.2f} "
+            f"{ohlc.get('open', 0):>12,.2f} "
+            f"{ohlc.get('high', 0):>12,.2f} "
+            f"{ohlc.get('low', 0):>12,.2f} "
+            f"{ohlc.get('close', 0):>12,.2f} "
+            f"{q.get('last_trade_time', '')}"
+        )
+
+
+def cmd_buy(args: argparse.Namespace) -> None:
+    if args.qty <= 0:
+        sys.exit("error: quantity must be a positive integer.")
+    sym = normalize_symbol(args.symbol)
+    ledger = load_ledger()
+
+    if args.price is not None:
+        if args.price <= 0:
+            sys.exit("error: price must be > 0.")
+        price = float(args.price)
+        price_source = "manual"
+    else:
+        price = fetch_ltps([sym])[sym]
+        price_source = "kite_ltp"
+
+    gross = round(price * args.qty, 2)
+    charges_detail = fetch_charges(sym, "BUY", args.qty, price)
+    charges = round(float(charges_detail.get("total", 0.0)), 2)
+    total_cost = round(gross + charges, 2)
+
+    if total_cost > ledger["cash"] + 1e-6:
+        sys.exit(
+            f"error: insufficient virtual cash. Need {fmt_inr(total_cost)} "
+            f"(gross {fmt_inr(gross)} + charges {fmt_inr(charges)}), "
+            f"have {fmt_inr(ledger['cash'])}."
+        )
+
+    holdings = ledger["holdings"]
+    existing = holdings.get(sym, {"qty": 0, "avg_price": 0.0})
+    new_qty = existing["qty"] + args.qty
+    new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
+    holdings[sym] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
+
+    ledger["cash"] = round(ledger["cash"] - total_cost, 2)
+    ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
+    trade = {
+        "id": len(ledger["trades"]) + 1,
+        "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "side": "BUY",
+        "product": "CNC",
+        "symbol": sym,
+        "qty": args.qty,
+        "price": round(price, 2),
+        "price_source": price_source,
+        "gross": gross,
+        "charges": charges,
+        "net": -total_cost,
+        "realized_pnl": 0.0,
+        "note": args.note or "",
+    }
+    ledger["trades"].append(trade)
+    save_ledger(ledger)
+
+    print(f"PAPER BUY  {args.qty} x {sym} @ {fmt_inr(price)} ({price_source})")
+    print(f"  Gross:   {fmt_inr(gross)}")
+    print(f"  Charges: {fmt_inr(charges)} (Zerodha CNC estimate)")
+    print(f"  Total:   {fmt_inr(total_cost)}")
+    print(f"  Cash left: {fmt_inr(ledger['cash'])}")
+
+
+def cmd_sell(args: argparse.Namespace) -> None:
+    if args.qty <= 0:
+        sys.exit("error: quantity must be a positive integer.")
+    sym = normalize_symbol(args.symbol)
+    ledger = load_ledger()
+    holdings = ledger["holdings"]
+    existing = holdings.get(sym)
+    if not existing or existing["qty"] < args.qty:
+        owned = existing["qty"] if existing else 0
+        sys.exit(f"error: insufficient holdings for {sym}. Own {owned}, tried to sell {args.qty}.")
+
+    if args.price is not None:
+        if args.price <= 0:
+            sys.exit("error: price must be > 0.")
+        price = float(args.price)
+        price_source = "manual"
+    else:
+        price = fetch_ltps([sym])[sym]
+        price_source = "kite_ltp"
+
+    gross = round(price * args.qty, 2)
+    charges_detail = fetch_charges(sym, "SELL", args.qty, price)
+    charges = round(float(charges_detail.get("total", 0.0)), 2)
+    proceeds = round(gross - charges, 2)
+
+    cost_basis = existing["avg_price"] * args.qty
+    realized = round(gross - cost_basis - charges, 2)
+
+    remaining = existing["qty"] - args.qty
+    if remaining == 0:
+        del holdings[sym]
+    else:
+        existing["qty"] = remaining
+
+    ledger["cash"] = round(ledger["cash"] + proceeds, 2)
+    ledger["realized_pnl"] = round(ledger["realized_pnl"] + realized, 2)
+    ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
+
+    trade = {
+        "id": len(ledger["trades"]) + 1,
+        "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "side": "SELL",
+        "product": "CNC",
+        "symbol": sym,
+        "qty": args.qty,
+        "price": round(price, 2),
+        "price_source": price_source,
+        "gross": gross,
+        "charges": charges,
+        "net": proceeds,
+        "realized_pnl": realized,
+        "note": args.note or "",
+    }
+    ledger["trades"].append(trade)
+    save_ledger(ledger)
+
+    print(f"PAPER SELL {args.qty} x {sym} @ {fmt_inr(price)} ({price_source})")
+    print(f"  Gross:        {fmt_inr(gross)}")
+    print(f"  Charges:      {fmt_inr(charges)} (Zerodha CNC estimate)")
+    print(f"  Net proceeds: {fmt_inr(proceeds)}")
+    print(f"  Realized P&L: {fmt_inr(realized)}")
+    print(f"  Cash now:     {fmt_inr(ledger['cash'])}")
+
+
+def cmd_portfolio(_args: argparse.Namespace) -> None:
+    ledger = load_ledger()
+    holdings = ledger["holdings"]
+    ltps = fetch_ltps(list(holdings.keys())) if holdings else {}
+
+    invested = 0.0
+    market_val = 0.0
+    unrealized = 0.0
+
+    print(f"Paper Portfolio ({LEDGER_PATH.name})")
+    print("=" * 86)
+    if not holdings:
+        print("No open holdings.")
+    else:
+        print(f"{'SYMBOL':<16} {'QTY':>6} {'AVG PRICE':>12} {'LTP':>12} {'CUR VALUE':>14} {'P&L':>12} {'%':>8}")
+        print("-" * 86)
+        for sym, pos in sorted(holdings.items()):
+            qty = pos["qty"]
+            avg = pos["avg_price"]
+            ltp = ltps[sym]
+            cost = qty * avg
+            val = qty * ltp
+            pnl = val - cost
+            pct = (pnl / cost * 100.0) if cost else 0.0
+            invested += cost
+            market_val += val
+            unrealized += pnl
+            print(
+                f"{sym:<16} {qty:>6} {avg:>12,.2f} {ltp:>12,.2f} "
+                f"{val:>14,.2f} {pnl:>+12,.2f} {pct:>+7.2f}%"
+            )
+    print("-" * 86)
+    total_equity = ledger["cash"] + market_val
+    overall_pnl = total_equity - ledger["starting_cash"]
+    overall_pct = (overall_pnl / ledger["starting_cash"] * 100.0) if ledger["starting_cash"] else 0.0
+
+    print(f"Starting cash:   {fmt_inr(ledger['starting_cash'])}")
+    print(f"Available cash:  {fmt_inr(ledger['cash'])}")
+    print(f"Invested cost:   {fmt_inr(invested)}")
+    print(f"Holdings value:  {fmt_inr(market_val)}")
+    print(f"Unrealized P&L:  {fmt_inr(unrealized)}")
+    print(f"Realized P&L:    {fmt_inr(ledger['realized_pnl'])}")
+    print(f"Total charges:   {fmt_inr(ledger['total_charges'])}")
+    print(f"Total equity:    {fmt_inr(total_equity)} ({overall_pnl:+,.2f} / {overall_pct:+.2f}%)")
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    ledger = load_ledger()
+    trades = ledger["trades"]
+    if not trades:
+        print("No paper trades yet.")
+        return
+    if args.limit:
+        trades = trades[-args.limit :]
+    print(f"{'#':>3} {'TIMESTAMP':<20} {'SIDE':<5} {'SYMBOL':<14} {'QTY':>5} {'PRICE':>10} {'CHARGES':>9} {'REALIZED':>11} {'NOTE'}")
+    print("-" * 100)
+    for t in trades:
+        ts = t["timestamp"].replace("T", " ")[:19]
+        realized = f"{t['realized_pnl']:+,.2f}" if t["side"] == "SELL" else "-"
+        print(
+            f"{t['id']:>3} {ts:<20} {t['side']:<5} {t['symbol']:<14} "
+            f"{t['qty']:>5} {t['price']:>10,.2f} {t['charges']:>9,.2f} {realized:>11} {t.get('note', '')}"
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Local paper-trading simulator using read-only Zerodha Kite CLI data."
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize a new paper account")
+    p_init.add_argument("--cash", type=float, default=DEFAULT_CASH, help="Starting virtual cash (INR)")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing ledger")
+    p_init.set_defaults(func=cmd_init)
+
+    p_reset = sub.add_parser("reset", help="Reset the paper account")
+    p_reset.add_argument("--cash", type=float, default=DEFAULT_CASH, help="Starting virtual cash (INR)")
+    p_reset.add_argument("--yes", action="store_true", help="Confirm reset")
+    p_reset.set_defaults(func=cmd_reset)
+
+    p_quote = sub.add_parser("quote", help="Fetch live quote(s) via kite CLI")
+    p_quote.add_argument("symbols", nargs="+", help="Symbols like INFY or NSE:NIFTYBEES")
+    p_quote.set_defaults(func=cmd_quote)
+
+    p_buy = sub.add_parser("buy", help="Simulate a CNC buy order")
+    p_buy.add_argument("symbol", help="Symbol like INFY or NSE:NIFTYBEES")
+    p_buy.add_argument("qty", type=int, help="Quantity of shares/units")
+    p_buy.add_argument("--price", type=float, help="Override fill price (defaults to live kite LTP)")
+    p_buy.add_argument("--note", help="Optional reason/note for the trade journal")
+    p_buy.set_defaults(func=cmd_buy)
+
+    p_sell = sub.add_parser("sell", help="Simulate a CNC sell order")
+    p_sell.add_argument("symbol", help="Symbol like INFY or NSE:NIFTYBEES")
+    p_sell.add_argument("qty", type=int, help="Quantity of shares/units")
+    p_sell.add_argument("--price", type=float, help="Override fill price (defaults to live kite LTP)")
+    p_sell.add_argument("--note", help="Optional reason/note for the trade journal")
+    p_sell.set_defaults(func=cmd_sell)
+
+    p_port = sub.add_parser("portfolio", help="Show virtual portfolio and live P&L")
+    p_port.set_defaults(func=cmd_portfolio)
+
+    p_hist = sub.add_parser("history", help="Show trade journal / history")
+    p_hist.add_argument("--limit", type=int, help="Show last N trades")
+    p_hist.set_defaults(func=cmd_history)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-hints="on">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>paper-kite — Virtual Trading Terminal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 2L2 12l6 6L22 4z" fill="currentColor" opacity="0.95"/>
+        <path d="M8 18l4 4 10-10-4-4z" fill="#3b82f6" opacity="0.85"/>
+      </svg>
+      <span class="brand-name">paper-kite</span>
+      <span class="badge-paper"><span class="badge-full">SIMULATION · READ-ONLY DATA</span><span class="badge-short">PAPER</span></span>
+    </div>
+
+    <div class="top-metrics" id="top-metrics">
+      <div class="metric">
+        <span class="label">Total Equity</span>
+        <span class="value mono" id="m-equity">₹1,00,000.00</span>
+      </div>
+      <div class="metric">
+        <span class="label">Available Cash</span>
+        <span class="value mono" id="m-cash">₹1,00,000.00</span>
+      </div>
+      <div class="metric">
+        <span class="label">Unrealized P&amp;L</span>
+        <span class="value mono" id="m-unrealized">₹0.00</span>
+      </div>
+      <div class="metric">
+        <span class="label">Realized P&amp;L</span>
+        <span class="value mono" id="m-realized">₹0.00</span>
+      </div>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn-ghost hints-toggle active" id="btn-hints" title="Toggle beginner hints &amp; help text"><span class="btn-ico">💡</span><span class="btn-text"> Hints</span></button>
+      <button class="btn-ghost" id="btn-guide" title="Open beginner user guide"><span class="btn-ico">?</span><span class="btn-text"> Guide</span></button>
+      <button class="btn-ghost" id="btn-refresh" title="Refresh quotes"><span class="btn-ico">↻</span><span class="btn-text"> Refresh</span></button>
+      <button class="btn-ghost" id="btn-theme" title="Toggle light/dark theme">☀</button>
+      <div class="profile-wrap" id="profile-wrap">
+        <button class="profile-btn" id="btn-profile" type="button" aria-haspopup="menu" aria-expanded="false" title="Account & Sign out">
+          <span class="avatar" id="profile-initials">U</span>
+          <span class="profile-label" id="profile-label">Account</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="profile-menu hidden" id="profile-menu" role="menu">
+          <div class="pm-head">
+            <div class="avatar lg" id="pm-initials">U</div>
+            <div class="pm-id">
+              <div class="pm-name" id="pm-name">User</div>
+              <div class="pm-email muted" id="pm-email">—</div>
+            </div>
+          </div>
+          <div class="pm-meta">
+            <div class="pm-row"><span>Provider</span><span id="pm-provider">Pocket ID</span></div>
+            <div class="pm-row"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
+            <div class="pm-row"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
+          </div>
+          <div class="pm-actions">
+            <a class="pm-logout" href="/auth/logout" role="menuitem">Sign out</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT: Watchlist -->
+    <aside class="panel watchlist-panel">
+      <div class="panel-header">
+        <span>Watchlist</span>
+        <span class="muted" id="wl-count">0</span>
+      </div>
+      <form class="add-symbol-form" id="add-symbol-form">
+        <input type="text" id="symbol-input" placeholder="Add symbol (e.g. SBIN, BSE:TCS)" autocomplete="off" />
+        <button type="submit" class="btn-sm">+</button>
+      </form>
+      <div class="watchlist-list" id="watchlist-list"></div>
+      <div class="hint hint-dock">Click a symbol to inspect its chart. ETFs (e.g. <b>NIFTYBEES</b>) diversify across many stocks with lower fees.</div>
+    </aside>
+
+    <!-- CENTER: Performance + Chart + Portfolio Tabs -->
+    <section class="center-col">
+      <div class="panel perf-strip" id="perf-strip">
+        <div class="perf-hero">
+          <span class="perf-label">Portfolio Value</span>
+          <div class="perf-hero-row">
+            <span class="perf-hero-val mono" id="p-equity">₹1,00,000.00</span>
+            <span class="perf-badge mono" id="p-overall-badge">₹0.00 (0.00%)</span>
+          </div>
+          <div class="alloc-bar" title="Portfolio allocation: Invested vs Cash">
+            <div class="alloc-seg invested" id="alloc-invested-bar" style="width:0%"></div>
+            <div class="alloc-seg cash" id="alloc-cash-bar" style="width:100%"></div>
+          </div>
+          <div class="alloc-legend mono">
+            <span><i class="dot invested"></i>Invested <b id="p-invested-pct">0%</b></span>
+            <span><i class="dot cash"></i>Cash <b id="p-cash-pct">100%</b></span>
+          </div>
+        </div>
+        <div class="perf-cards">
+          <div class="perf-card">
+            <span class="perf-label">Invested Cost</span>
+            <span class="perf-val mono" id="p-invested">₹0.00</span>
+            <span class="perf-sub mono" id="p-holdings-val">Worth ₹0.00</span>
+          </div>
+          <div class="perf-card">
+            <span class="perf-label">Unrealized P&amp;L</span>
+            <span class="perf-val mono" id="p-unrealized">₹0.00</span>
+            <span class="perf-sub mono" id="p-unrealized-pct">0.00% on open</span>
+          </div>
+          <div class="perf-card">
+            <span class="perf-label">Realized P&amp;L</span>
+            <span class="perf-val mono" id="p-realized">₹0.00</span>
+            <span class="perf-sub mono" id="p-closed-count">0 closed sells</span>
+          </div>
+          <div class="perf-card">
+            <span class="perf-label">Charges Paid</span>
+            <span class="perf-val mono" id="p-charges">₹0.00</span>
+            <span class="perf-sub mono" id="p-charges-pct">0.00% fee drag</span>
+          </div>
+        </div>
+        <div class="hint hint-strip">💡 <b>Total Equity</b> = Cash + Holdings value. Watch <b>fee drag</b> — ETFs have much lower STT than individual stocks.</div>
+      </div>
+
+      <div class="panel chart-panel">
+        <div class="chart-header">
+          <div class="chart-title">
+            <span class="sym-name" id="active-symbol">NSE:NIFTYBEES</span>
+            <span class="sym-price mono" id="active-ltp">—</span>
+            <span class="sym-change mono" id="active-change">—</span>
+          </div>
+          <div class="tf-group" id="tf-group">
+            <button data-interval="5minute">5m</button>
+            <button data-interval="15minute">15m</button>
+            <button data-interval="60minute">1H</button>
+            <button data-interval="day" class="active">1D</button>
+          </div>
+        </div>
+        <div class="ohlc-strip mono" id="ohlc-strip">
+          <span>O <b id="s-open">—</b></span>
+          <span>H <b id="s-high">—</b></span>
+          <span>L <b id="s-low">—</b></span>
+          <span>Prev C <b id="s-close">—</b></span>
+          <span>LC <b id="s-lc">—</b></span>
+          <span>UC <b id="s-uc">—</b></span>
+          <span class="muted" id="s-time"></span>
+        </div>
+        <div id="chart-container" class="chart-container"></div>
+        <div class="chart-quick-actions">
+          <button type="button" class="btn-submit buy" id="quick-buy">Paper BUY</button>
+          <button type="button" class="btn-submit sell" id="quick-sell">Paper SELL</button>
+        </div>
+        <div class="hint hint-dock">Green candles closed higher than open; red closed lower. Bars at the bottom show trading volume.</div>
+      </div>
+
+      <div class="panel bottom-panel">
+        <div class="tabs">
+          <button class="tab active" data-tab="holdings">Holdings (<span id="h-count">0</span>)</button>
+          <button class="tab" data-tab="history">Trade History (<span id="t-count">0</span>)</button>
+          <button class="tab" data-tab="account">Account</button>
+        </div>
+
+        <div class="tab-body" id="tab-holdings">
+          <div class="hint hint-inline"><b>Weight</b> shows how concentrated each position is. Unrealized P&amp;L is "paper" profit/loss until you sell.</div>
+          <div class="table-scroll">
+          <table class="data-table data-table-holdings">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Weight</th>
+                <th class="num">Qty</th>
+                <th class="num">Avg Price</th>
+                <th class="num">LTP</th>
+                <th class="num">Invested</th>
+                <th class="num">Cur. Value</th>
+                <th class="num">P&amp;L</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="holdings-tbody"></tbody>
+          </table>
+          </div>
+        </div>
+
+        <div class="tab-body hidden" id="tab-history">
+          <div class="hint hint-inline">Your trade journal — compare <b>Charges</b> and <b>Notes</b> across buys and sells to learn what worked.</div>
+          <div class="table-scroll">
+          <table class="data-table data-table-history">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Time</th>
+                <th>Side</th>
+                <th>Symbol</th>
+                <th class="num">Qty</th>
+                <th class="num">Price</th>
+                <th class="num">Charges</th>
+                <th class="num">Realized</th>
+                <th>Note</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+          </div>
+        </div>
+
+        <div class="tab-body hidden" id="tab-account">
+          <div class="hint hint-inline">Keeping some cash in reserve helps manage risk. <b>Win Rate</b> counts profitable closed sells (after charges).</div>
+          <div class="account-grid">
+            <div class="stat-card">
+              <div class="label">Starting Capital</div>
+              <div class="stat-val mono" id="a-start">₹1,00,000.00</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">Invested Cost</div>
+              <div class="stat-val mono" id="a-invested">₹0.00</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">Holdings Value</div>
+              <div class="stat-val mono" id="a-value">₹0.00</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">Total Charges Paid</div>
+              <div class="stat-val mono" id="a-charges">₹0.00</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">Overall Return</div>
+              <div class="stat-val mono" id="a-return">₹0.00 (0.00%)</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">Win Rate (Closed)</div>
+              <div class="stat-val mono" id="a-winrate">—</div>
+            </div>
+          </div>
+          <div class="breakdown-box" id="breakdown-box">
+            <div class="breakdown-title">Portfolio Allocation Breakdown</div>
+            <div id="breakdown-list" class="breakdown-list"></div>
+          </div>
+          <div class="reset-box">
+            <label>Reset virtual account to ₹</label>
+            <input type="number" id="reset-cash" value="100000" min="1000" step="1000" />
+            <button class="btn-danger" id="btn-reset">Reset Paper Account</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Order Ticket -->
+    <aside class="panel ticket-panel">
+      <div class="side-toggle">
+        <button class="side-btn buy active" id="side-buy">BUY</button>
+        <button class="side-btn sell" id="side-sell">SELL</button>
+      </div>
+      <div class="ticket-body">
+        <div class="ticket-sym">
+          <span id="ticket-symbol">NSE:NIFTYBEES</span>
+          <span class="badge-cnc">CNC · Delivery</span>
+        </div>
+
+        <div class="field">
+          <label for="order-type">Order Type</label>
+          <select id="order-type">
+            <option value="MARKET">Market (Live Kite LTP)</option>
+            <option value="LIMIT">Custom Test Price</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="order-qty">Qty</label>
+            <input type="number" id="order-qty" value="1" min="1" step="1" />
+          </div>
+          <div class="field">
+            <label for="order-price">Price (₹)</label>
+            <input type="number" id="order-price" step="0.05" disabled />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="order-note">Journal Note (optional)</label>
+          <input type="text" id="order-note" placeholder="Why this trade?" />
+        </div>
+        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage on Zerodha). Switch to <i>Custom Test Price</i> to practice limit orders.</div>
+
+        <div class="estimate-box mono">
+          <div class="est-row"><span>Order Value</span><span id="est-gross">₹0.00</span></div>
+          <div class="est-row"><span>Est. Charges (STT/GST/Stamp)</span><span id="est-charges">₹0.00</span></div>
+          <div class="est-row total"><span id="est-total-label">Total Debit</span><span id="est-total">₹0.00</span></div>
+          <div class="est-row sub"><span>Available Cash</span><span id="est-cash">₹0.00</span></div>
+          <div class="est-row sub"><span>Owned Qty</span><span id="est-owned">0</span></div>
+        </div>
+
+        <button class="btn-submit buy" id="btn-submit">Paper BUY NSE:NIFTYBEES</button>
+        <div class="toast hidden" id="ticket-toast"></div>
+      </div>
+      <div class="ticket-footer">
+        No real orders are placed. Uses live Zerodha Kite market data &amp; exact CNC charge estimates.
+      </div>
+    </aside>
+  </main>
+
+  <div class="modal-backdrop hidden" id="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="guide-title">paper-kite — Beginner User Guide</h2>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">Safe simulated investing powered by real Zerodha Kite data</p>
+        </div>
+        <button class="btn-ghost" id="guide-close" aria-label="Close guide">✕ Close</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="guide-banner">
+          <div>
+            <div class="guide-banner-title">● Data Source: Real Zerodha Kite (Read-Only)</div>
+            <div class="guide-banner-sub">
+              Prices, charts, circuit limits, and charges come directly from your logged-in <code>kite</code> CLI session:
+              <code>kite market quote</code> (LTP/OHLC), <code>kite historical candles</code> (charts), and
+              <code>kite margins charges</code> (STT, stamp duty, GST, exchange/SEBI fees).
+              <strong>No real orders, GTTs, or alerts are ever placed.</strong>
+            </div>
+            <div class="guide-banner-sub" style="margin-top:6px;">
+              <strong>Market hours:</strong> NSE/BSE trade Mon–Fri, 9:15 AM – 3:30 PM IST. On weekends and holidays (like Dec 25), quotes reflect the most recent closing session.
+            </div>
+          </div>
+        </div>
+
+        <h3 class="guide-h3">1. Quick Start (4 Steps)</h3>
+        <div class="guide-steps">
+          <div class="guide-step">
+            <span class="step-num">1</span>
+            <div><b>Pick a symbol</b> in the left Watchlist (or add any NSE/BSE stock/ETF like <code>SBIN</code>, <code>GOLDBEES</code>, or <code>BSE:TCS</code>).</div>
+          </div>
+          <div class="guide-step">
+            <span class="step-num">2</span>
+            <div><b>Read the chart</b> in the center. Switch between <code>5m</code>, <code>15m</code>, <code>1H</code>, and <code>1D</code> candlesticks with volume bars below.</div>
+          </div>
+          <div class="guide-step">
+            <span class="step-num">3</span>
+            <div><b>Place a paper trade</b> on the right. Choose <b>BUY</b> or <b>SELL</b>, enter quantity (or pick <i>Custom Test Price</i> to simulate a limit order), check the estimated charges, add a journal note, and submit.</div>
+          </div>
+          <div class="guide-step">
+            <span class="step-num">4</span>
+            <div><b>Review &amp; learn</b> in <b>Holdings</b> (live P&amp;L), <b>Trade History</b> (your journal), and <b>Account</b> (overall return &amp; reset).</div>
+          </div>
+        </div>
+
+        <h3 class="guide-h3">2. Key Terms Explained</h3>
+        <div class="guide-glossary">
+          <div><b>LTP</b> — Last Traded Price (the most recent price a share traded at).</div>
+          <div><b>CNC</b> — Cash &amp; Carry (delivery investing, no leverage — safest default for beginners).</div>
+          <div><b>OHLC</b> — Open, High, Low, Previous Close for the current/latest session.</div>
+          <div><b>LC / UC</b> — Lower / Upper Circuit price limits allowed for the day.</div>
+          <div><b>Avg Price</b> — Weighted average cost per share across all your buys.</div>
+          <div><b>Unrealized P&amp;L</b> — Paper profit/loss on shares you still hold.</div>
+          <div><b>Realized P&amp;L</b> — Locked-in profit/loss from completed sells (after charges).</div>
+          <div><b>Charges</b> — Brokerage (₹0 for CNC delivery on Zerodha) + STT, stamp duty, exchange/SEBI fees, and GST. Notice ETFs like <code>NIFTYBEES</code> have much lower STT than stocks!</div>
+        </div>
+
+        <h3 class="guide-h3">3. Shared with the CLI &amp; Session Expiry</h3>
+        <p class="guide-p">
+          This web dashboard and <code>./paper.py</code> share the exact same local file:
+          <code>paper_ledger.json</code>. Every paper trade you place here appears in CLI commands
+          (<code>./paper.py portfolio</code>, <code>./paper.py history</code>) and vice versa.
+        </p>
+        <p class="guide-p">
+          Zerodha sessions expire daily. If quotes ever fail to load, run <code>kite auth login</code> in your terminal and click <b>↻ Refresh</b>.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
+    <button type="button" class="mnav-btn active" data-view="overview">
+      <span class="mnav-ico" aria-hidden="true">◎</span>
+      <span>Overview</span>
+    </button>
+    <button type="button" class="mnav-btn" data-view="watchlist">
+      <span class="mnav-ico" aria-hidden="true">≡</span>
+      <span>Watch</span>
+    </button>
+    <button type="button" class="mnav-btn" data-view="chart">
+      <span class="mnav-ico" aria-hidden="true">◿</span>
+      <span>Chart</span>
+    </button>
+    <button type="button" class="mnav-btn" data-view="trade">
+      <span class="mnav-ico" aria-hidden="true">⇄</span>
+      <span>Trade</span>
+    </button>
+  </nav>
+
+  <script src="/app.js"></script>
+</body>
+</html>

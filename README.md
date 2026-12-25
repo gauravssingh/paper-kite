@@ -19,9 +19,9 @@ New to investing? Start with [STARTER_GUIDE.md](STARTER_GUIDE.md).
 ![paper-kite desktop light mode](docs/screenshots/dashboard-light.png)
 
 ### Mobile
-<p align="center">
-  <img src="docs/screenshots/mobile.png" alt="paper-kite mobile view" width="320" />
-</p>
+| Overview | Watchlist | Chart | Trade |
+| :---: | :---: | :---: | :---: |
+| ![Mobile Overview](docs/screenshots/mobile-overview.png) | ![Mobile Watchlist](docs/screenshots/mobile-watchlist.png) | ![Mobile Chart](docs/screenshots/mobile-chart.png) | ![Mobile Trade](docs/screenshots/mobile-trade.png) |
 
 ---
 

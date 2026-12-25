@@ -12,16 +12,25 @@ local virtual ledger (`paper_ledger.json`). NEVER places real orders.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import datetime as dt
+import hmac
 import json
+import math
+import os
 import sys
 import threading
+import time
+from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 import paper
+
+DEFAULT_MCP_ENV_FILE = Path.home() / ".config" / "paper-kite" / "mcp.env"
 
 DEFAULT_WATCHLIST = [
     "NSE:NIFTYBEES",
@@ -50,9 +59,9 @@ mcp = MCPServer(
         "paper-kite is a safe virtual (paper) trading simulator for Indian equities & ETFs "
         "(NSE/BSE) backed by read-only Zerodha Kite CLI market data. "
         "It NEVER places real orders — all trades update only the local virtual ledger "
-        "(paper_ledger.json). Use get_quotes / get_historical_candles / estimate_charges "
-        "before calling place_paper_order. Only call reset_paper_account(confirm=True) "
-        "when the user explicitly asks to wipe and reset their virtual portfolio."
+        "(paper_ledger.json). Use get_quotes / get_historical_candles / get_portfolio_snapshot_metrics / "
+        "estimate_charges, and preview with place_paper_order(..., dry_run=True) before executing. "
+        "Only call reset_paper_account(confirm=True) when the user explicitly asks to wipe and reset."
     ),
     version="1.0.0",
 )
@@ -193,6 +202,162 @@ def _build_portfolio_state() -> dict[str, Any]:
 def get_portfolio_state() -> dict[str, Any]:
     """Get the full virtual portfolio state: summary KPIs, live holdings with weights/P&L, and watchlist quotes."""
     return _build_portfolio_state()
+
+
+@mcp.tool()
+def get_portfolio_snapshot_metrics(concentration_threshold_pct: float = 25.0) -> dict[str, Any]:
+    """Compute portfolio risk, diversification, fee drag, win/loss, and equity-curve metrics.
+
+    Also records today's equity snapshot in paper_ledger.json so max drawdown,
+    volatility, and Sharpe ratio build automatically over time.
+
+    Args:
+        concentration_threshold_pct: Flag any holding whose weight >= this % of total equity (default 25.0).
+    """
+    if concentration_threshold_pct <= 0 or concentration_threshold_pct > 100:
+        raise ValueError("concentration_threshold_pct must be between 0 and 100.")
+
+    state = _build_portfolio_state()
+    summary = state["summary"]
+    holdings = state["holdings"]
+    total_equity = float(summary["total_equity"])
+    starting_cash = float(summary["starting_cash"])
+
+    today = dt.date.today().isoformat()
+    with _lock:
+        ledger = _load_ledger()
+        trades = list(ledger.get("trades", []))
+        snapshots: list[dict[str, Any]] = list(ledger.get("equity_snapshots", []))
+        updated = False
+        if snapshots and snapshots[-1].get("date") == today:
+            if abs(float(snapshots[-1].get("equity", 0.0)) - total_equity) >= 0.01:
+                snapshots[-1] = {
+                    "date": today,
+                    "equity": total_equity,
+                    "cash": float(summary["cash"]),
+                    "holdings_value": float(summary["holdings_value"]),
+                }
+                updated = True
+        else:
+            snapshots.append(
+                {
+                    "date": today,
+                    "equity": total_equity,
+                    "cash": float(summary["cash"]),
+                    "holdings_value": float(summary["holdings_value"]),
+                }
+            )
+            updated = True
+        if updated:
+            ledger["equity_snapshots"] = snapshots[-365:]
+            _save_ledger(ledger)
+
+    # Concentration & diversification (weights across total equity)
+    weights = sorted((float(h["weight_pct"]) for h in holdings), reverse=True)
+    top1_weight = round(weights[0], 2) if weights else 0.0
+    top3_weight = round(sum(weights[:3]), 2) if weights else 0.0
+    hhi = round(sum((w / 100.0) ** 2 for w in weights), 4)
+    warnings: list[dict[str, Any]] = []
+    for h in holdings:
+        if float(h["weight_pct"]) >= concentration_threshold_pct:
+            warnings.append(
+                {
+                    "type": "CONCENTRATION_RISK",
+                    "symbol": h["symbol"],
+                    "weight_pct": h["weight_pct"],
+                    "threshold_pct": concentration_threshold_pct,
+                    "message": (
+                        f"{h['symbol']} is {h['weight_pct']:.2f}% of total equity "
+                        f"(threshold: {concentration_threshold_pct:.1f}%)."
+                    ),
+                }
+            )
+
+    # Closed trade performance stats
+    sells = [t for t in trades if t.get("side") == "SELL"]
+    gains = [float(t["realized_pnl"]) for t in sells if float(t.get("realized_pnl", 0.0)) > 0]
+    losses = [float(t["realized_pnl"]) for t in sells if float(t.get("realized_pnl", 0.0)) < 0]
+    gross_profit = sum(gains)
+    gross_loss = abs(sum(losses))
+    profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (None if not gains else 999.0)
+
+    # Equity curve drawdown / volatility / Sharpe
+    curve = [starting_cash, *[float(s["equity"]) for s in snapshots if s.get("equity")]]
+    peak = curve[0]
+    max_drawdown_pct = 0.0
+    for val in curve:
+        if val > peak:
+            peak = val
+        if peak > 0:
+            dd = ((peak - val) / peak) * 100.0
+            if dd > max_drawdown_pct:
+                max_drawdown_pct = dd
+
+    daily_returns: list[float] = []
+    for i in range(1, len(snapshots)):
+        prev_eq = float(snapshots[i - 1].get("equity", 0.0))
+        cur_eq = float(snapshots[i].get("equity", 0.0))
+        if prev_eq > 0:
+            daily_returns.append((cur_eq - prev_eq) / prev_eq)
+
+    daily_vol_pct: float | None = None
+    annualized_vol_pct: float | None = None
+    sharpe_ratio: float | None = None
+    if len(daily_returns) >= 2:
+        mean_r = sum(daily_returns) / len(daily_returns)
+        var = sum((r - mean_r) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
+        std_r = math.sqrt(var)
+        daily_vol_pct = round(std_r * 100.0, 3)
+        annualized_vol_pct = round(std_r * math.sqrt(252) * 100.0, 2)
+        if std_r > 0:
+            sharpe_ratio = round((mean_r / std_r) * math.sqrt(252), 2)
+
+    cash_pct = round((float(summary["cash"]) / total_equity) * 100.0, 2) if total_equity else 0.0
+    invested_pct = round(max(0.0, 100.0 - cash_pct), 2) if total_equity else 0.0
+    avg_charge = round(float(summary["total_charges"]) / len(trades), 2) if trades else 0.0
+
+    return {
+        "mode": "PAPER_TRADING",
+        "as_of_date": today,
+        "summary": {
+            "total_equity": total_equity,
+            "starting_cash": starting_cash,
+            "overall_pnl": summary["overall_pnl"],
+            "overall_pnl_pct": summary["overall_pnl_pct"],
+            "cash_pct": cash_pct,
+            "invested_pct": invested_pct,
+            "fee_drag_pct": summary["fee_drag_pct"],
+            "total_charges": summary["total_charges"],
+            "avg_charge_per_trade": avg_charge,
+        },
+        "risk_and_diversification": {
+            "open_positions": len(holdings),
+            "top_1_weight_pct": top1_weight,
+            "top_3_weight_pct": top3_weight,
+            "hhi_index": hhi,
+            "concentration_threshold_pct": concentration_threshold_pct,
+            "warnings": warnings,
+        },
+        "equity_curve_metrics": {
+            "snapshot_count": len(snapshots),
+            "max_drawdown_pct": round(max_drawdown_pct, 2),
+            "daily_volatility_pct": daily_vol_pct,
+            "annualized_volatility_pct": annualized_vol_pct,
+            "sharpe_ratio_annualized": sharpe_ratio,
+        },
+        "trade_performance": {
+            "total_trades": len(trades),
+            "closed_sells": len(sells),
+            "winning_sells": len(gains),
+            "losing_sells": len(losses),
+            "win_rate_pct": summary["win_rate_pct"],
+            "avg_win": round(gross_profit / len(gains), 2) if gains else None,
+            "avg_loss": round(sum(losses) / len(losses), 2) if losses else None,
+            "largest_win": round(max(gains), 2) if gains else None,
+            "largest_loss": round(min(losses), 2) if losses else None,
+            "profit_factor": profit_factor,
+        },
+    }
 
 
 @mcp.tool()
@@ -357,8 +522,12 @@ def place_paper_order(
     qty: int,
     price: float | None = None,
     note: str = "",
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Place a SIMULATED CNC paper BUY or SELL order in paper_ledger.json (NEVER places a real order).
+
+    Pass dry_run=True to validate and preview exact charges, cash_after, new average price,
+    estimated realized P&L, and post-trade weight without modifying paper_ledger.json.
 
     Args:
         symbol: Symbol like "NIFTYBEES" or "NSE:INFY".
@@ -366,6 +535,7 @@ def place_paper_order(
         qty: Positive integer quantity.
         price: Optional simulated fill price (limit test). Omit to fill at live Kite LTP.
         note: Optional journal reason/note for this trade.
+        dry_run: When True, simulate & return preview only without saving to the ledger.
     """
     norm = paper.normalize_symbol(symbol)
     norm_side = side.upper()
@@ -401,10 +571,12 @@ def place_paper_order(
             existing = holdings.get(norm, {"qty": 0, "avg_price": 0.0})
             new_qty = existing["qty"] + qty
             new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
-            holdings[norm] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
-            ledger["cash"] = round(ledger["cash"] - total_cost, 2)
+            cash_after = round(ledger["cash"] - total_cost, 2)
             realized = 0.0
             net = -total_cost
+            if not dry_run:
+                holdings[norm] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
+                ledger["cash"] = cash_after
         else:
             existing = holdings.get(norm)
             if not existing or existing["qty"] < qty:
@@ -413,16 +585,18 @@ def place_paper_order(
             proceeds = round(gross - charges, 2)
             cost_basis = existing["avg_price"] * qty
             realized = round(gross - cost_basis - charges, 2)
-            remaining = existing["qty"] - qty
-            if remaining == 0:
-                del holdings[norm]
-            else:
-                existing["qty"] = remaining
-            ledger["cash"] = round(ledger["cash"] + proceeds, 2)
-            ledger["realized_pnl"] = round(ledger["realized_pnl"] + realized, 2)
+            new_qty = existing["qty"] - qty
+            new_avg = existing["avg_price"] if new_qty > 0 else 0.0
+            cash_after = round(ledger["cash"] + proceeds, 2)
             net = proceeds
+            if not dry_run:
+                if new_qty == 0:
+                    del holdings[norm]
+                else:
+                    existing["qty"] = new_qty
+                ledger["cash"] = cash_after
+                ledger["realized_pnl"] = round(ledger["realized_pnl"] + realized, 2)
 
-        ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
         trade = {
             "id": len(ledger["trades"]) + 1,
             "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -438,12 +612,29 @@ def place_paper_order(
             "realized_pnl": realized,
             "note": (note or "").strip(),
         }
-        ledger["trades"].append(trade)
-        _save_ledger(ledger)
-        cash_after = ledger["cash"]
+        if not dry_run:
+            ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
+            ledger["trades"].append(trade)
+            _save_ledger(ledger)
+
+    if dry_run:
+        return {
+            "mode": "PAPER_TRADING",
+            "dry_run": True,
+            "message": "Preview only — paper_ledger.json was NOT modified. Call again with dry_run=False to execute.",
+            "projected_trade": trade,
+            "projected_position": {
+                "symbol": norm,
+                "qty_after": new_qty,
+                "avg_price_after": round(new_avg, 2),
+            },
+            "cash_after": cash_after,
+            "charges_detail": charges_detail,
+        }
 
     return {
         "mode": "PAPER_TRADING",
+        "dry_run": False,
         "trade": trade,
         "cash_after": round(cash_after, 2),
         "charges_detail": charges_detail,
@@ -583,7 +774,173 @@ def trade_checklist(symbol: str, side: str = "BUY") -> str:
     )
 
 
+def load_mcp_env_file(path: Path | None = None) -> None:
+    """Load KEY=VALUE pairs from ~/.config/paper-kite/mcp.env without overwriting existing env vars."""
+    env_path = path or Path(os.environ.get("PAPER_KITE_MCP_ENV_FILE", str(DEFAULT_MCP_ENV_FILE)))
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+class _McpHttpAuthWrapper:
+    """ASGI wrapper enforcing /healthz, bearer token on /mcp, secret path /mcp/<secret>, host check & rate limit."""
+
+    def __init__(
+        self,
+        inner_app: Any,
+        *,
+        bearer_token: str = "",
+        secret_path_token: str = "",
+        public_host: str = "",
+        rate_limit_per_min: int = 60,
+    ) -> None:
+        self.inner = inner_app
+        self.bearer_token = bearer_token.strip()
+        self.secret_path_token = (secret_path_token or bearer_token).strip()
+        self.public_host = public_host.strip().lower().split(":", 1)[0]
+        self.rate_limit_per_min = max(1, int(rate_limit_per_min))
+        self._hits: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+        self._rate_lock = threading.Lock()
+
+    def _allow_ip(self, ip: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._rate_lock:
+            dq = self._hits[ip]
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= self.rate_limit_per_min:
+                return False
+            dq.append(now)
+            return True
+
+    @staticmethod
+    def _headers_map(scope: dict[str, Any]) -> dict[str, str]:
+        return {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+        }
+
+    @staticmethod
+    async def _send_json(send: Any, status: int, body: dict[str, Any]) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(raw)).encode("latin-1")),
+                    (b"cache-control", b"no-store"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": raw})
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.inner(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "/")
+        headers = self._headers_map(scope)
+
+        # Public health check (no secrets returned)
+        if path == "/healthz":
+            await self._send_json(send, 200, {"ok": True, "app": "paper-kite-mcp", "mode": "PAPER_TRADING"})
+            return
+
+        # Optional public hostname restriction
+        if self.public_host:
+            req_host = headers.get("host", "").strip().lower().split(":", 1)[0]
+            if req_host not in {self.public_host, "127.0.0.1", "localhost"}:
+                await self._send_json(send, 403, {"error": "Host not allowed"})
+                return
+
+        client_ip = (
+            headers.get("cf-connecting-ip")
+            or (scope.get("client")[0] if scope.get("client") else "unknown")
+        )
+        if not self._allow_ip(client_ip):
+            await self._send_json(send, 429, {"error": "Rate limit exceeded"})
+            return
+
+        # Route 1: Secret path /mcp/<secret> (for ChatGPT / web LLM connectors without custom headers)
+        if path.startswith("/mcp/"):
+            candidate = path[len("/mcp/") :].strip("/")
+            if not self.secret_path_token or not hmac.compare_digest(candidate, self.secret_path_token):
+                await self._send_json(send, 404, {"error": "Not found"})
+                return
+            rewritten = dict(scope)
+            rewritten["path"] = "/mcp"
+            rewritten["raw_path"] = b"/mcp"
+            await self.inner(rewritten, receive, send)
+            return
+
+        # Route 2: Bearer-token /mcp (for Claude Code, Cursor, Antigravity, HTTP clients)
+        if path == "/mcp":
+            if self.bearer_token:
+                auth = headers.get("authorization", "")
+                if not auth.lower().startswith("bearer "):
+                    await self._send_json(send, 401, {"error": "Missing bearer token"})
+                    return
+                provided = auth[7:].strip()
+                if not hmac.compare_digest(provided, self.bearer_token):
+                    await self._send_json(send, 401, {"error": "Invalid bearer token"})
+                    return
+            await self.inner(scope, receive, send)
+            return
+
+        await self._send_json(send, 404, {"error": "Not found"})
+
+
+def build_http_app(
+    *,
+    bearer_token: str | None = None,
+    secret_path_token: str | None = None,
+    public_host: str | None = None,
+    rate_limit_per_min: int | None = None,
+) -> _McpHttpAuthWrapper:
+    """Build the authenticated Streamable HTTP ASGI app (safe behind Cloudflare Tunnel)."""
+    load_mcp_env_file()
+    token = os.environ.get("PAPER_KITE_MCP_TOKEN", "") if bearer_token is None else bearer_token
+    secret = (
+        os.environ.get("PAPER_KITE_MCP_SECRET_PATH", "")
+        if secret_path_token is None
+        else secret_path_token
+    )
+    pub_host = (
+        os.environ.get("PAPER_KITE_PUBLIC_MCP_HOST", "") if public_host is None else public_host
+    )
+    rate_lim = (
+        int(os.environ.get("PAPER_KITE_MCP_RATE_LIMIT", "60"))
+        if rate_limit_per_min is None
+        else rate_limit_per_min
+    )
+    inner = mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    return _McpHttpAuthWrapper(
+        inner,
+        bearer_token=token,
+        secret_path_token=secret,
+        public_host=pub_host,
+        rate_limit_per_min=rate_lim,
+    )
+
+
 def main() -> None:
+    load_mcp_env_file()
     parser = argparse.ArgumentParser(description="Run the paper-kite MCP server.")
     parser.add_argument(
         "--transport",
@@ -597,6 +954,11 @@ def main() -> None:
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")
+    elif args.transport == "streamable-http":
+        import uvicorn
+
+        app = build_http_app()
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     else:
         mcp.run(transport=args.transport, host=args.host, port=args.port)
 

@@ -79,6 +79,7 @@ def test_mcp_registers_tools_resources_prompts():
     tool_names = {t.name for t in tools}
     assert {
         "get_portfolio_state",
+        "get_portfolio_snapshot_metrics",
         "get_quotes",
         "get_ltp",
         "get_historical_candles",
@@ -182,3 +183,90 @@ def test_watchlist_management(isolated_ledger: Path):
 
     with pytest.raises(ValueError, match="not found"):
         mcp_server.manage_watchlist("add", "NSE:DOESNOTEXIST")
+
+
+def test_dry_run_order_and_snapshot_metrics(isolated_ledger: Path):
+    preview = mcp_server.place_paper_order("INFY", "BUY", 20, dry_run=True)
+    assert preview["dry_run"] is True
+    assert preview["projected_position"]["qty_after"] == 20
+    assert preview["cash_after"] < 100_000.0
+    # Ledger was NOT modified
+    hist = mcp_server.get_trade_history()
+    assert hist["total_matching"] == 0
+
+    # Now execute for real (20 * 1500 = 30,000 -> ~30% concentration > 25%)
+    done = mcp_server.place_paper_order("INFY", "BUY", 20, dry_run=False, note="Test conc")
+    assert done["dry_run"] is False
+
+    metrics = mcp_server.get_portfolio_snapshot_metrics(concentration_threshold_pct=25.0)
+    assert metrics["risk_and_diversification"]["top_1_weight_pct"] > 25.0
+    assert len(metrics["risk_and_diversification"]["warnings"]) == 1
+    assert metrics["risk_and_diversification"]["warnings"][0]["symbol"] == "NSE:INFY"
+    assert metrics["equity_curve_metrics"]["snapshot_count"] == 1
+
+
+def test_http_auth_wrapper_guards():
+    async def dummy_inner(scope, receive, send):
+        raw = b'{"ok":true,"reached_inner":true}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode())],
+            }
+        )
+        await send({"type": "http.response.body", "body": raw})
+
+    app = mcp_server._McpHttpAuthWrapper(
+        dummy_inner,
+        bearer_token="tok-123",
+        secret_path_token="sec-456",
+        public_host="mcp-paper-kite.gauravs-apps.in",
+        rate_limit_per_min=20,
+    )
+
+    async def call(path: str, headers: list[tuple[bytes, bytes]]):
+        status = None
+        body = b""
+        scope = {"type": "http", "path": path, "headers": headers, "client": ("1.2.3.4", 1234)}
+
+        async def recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            nonlocal status, body
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+            elif msg["type"] == "http.response.body":
+                body += msg.get("body", b"")
+
+        await app(scope, recv, send)
+        return status, json.loads(body.decode("utf-8"))
+
+    # Public healthz
+    st, data = asyncio.run(call("/healthz", [(b"host", b"mcp-paper-kite.gauravs-apps.in")]))
+    assert st == 200 and data["ok"] is True
+
+    # Bad host blocked
+    st, _ = asyncio.run(call("/mcp", [(b"host", b"evil.example")]))
+    assert st == 403
+
+    # Missing / wrong bearer blocked
+    st, _ = asyncio.run(call("/mcp", [(b"host", b"mcp-paper-kite.gauravs-apps.in")]))
+    assert st == 401
+    st, _ = asyncio.run(call("/mcp", [(b"host", b"mcp-paper-kite.gauravs-apps.in"), (b"authorization", b"Bearer nope")]))
+    assert st == 401
+
+    # Valid bearer allowed
+    st, data = asyncio.run(call("/mcp", [(b"host", b"mcp-paper-kite.gauravs-apps.in"), (b"authorization", b"Bearer tok-123")]))
+    assert st == 200 and data["reached_inner"] is True
+
+    # Wrong secret path -> 404, valid secret path -> 200
+    st, _ = asyncio.run(call("/mcp/wrong", [(b"host", b"mcp-paper-kite.gauravs-apps.in")]))
+    assert st == 404
+    st, data = asyncio.run(call("/mcp/sec-456", [(b"host", b"mcp-paper-kite.gauravs-apps.in")]))
+    assert st == 200 and data["reached_inner"] is True
+
+    # Unrelated routes -> 404
+    st, _ = asyncio.run(call("/login", [(b"host", b"mcp-paper-kite.gauravs-apps.in")]))
+    assert st == 404

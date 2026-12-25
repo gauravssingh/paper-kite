@@ -131,11 +131,12 @@ Auth is **disabled by default** for local loopback use. To enable OIDC, place th
 | Tool | Description |
 | --- | --- |
 | `get_portfolio_state` | Full summary KPIs, holdings with weights/P&L, win rate, and watchlist quotes |
+| `get_portfolio_snapshot_metrics` | Risk/diversification warnings (>25% concentration), HHI, fee drag, win/loss stats, and equity-curve drawdown/volatility/Sharpe |
 | `get_quotes` | Live NSE/BSE quote snapshots (LTP, OHLC, prev close, change, circuits, volume) |
 | `get_ltp` | Fast last-traded price lookup |
 | `get_historical_candles` | Historical OHLCV candles (`5minute`, `15minute`, `60minute`, `day`) |
 | `estimate_charges` | Exact Zerodha CNC charge breakdown before trading |
-| `place_paper_order` | Simulate a CNC `BUY` or `SELL` order (Market or custom limit price + note) |
+| `place_paper_order` | Simulate a CNC `BUY` or `SELL` order (supports `dry_run=True` preview mode) |
 | `get_trade_history` | Filterable trade journal (newest first) |
 | `get_watchlist` | Current watchlist with live quotes |
 | `manage_watchlist` | Add or remove symbols (`add` / `remove`) |

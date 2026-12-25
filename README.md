@@ -10,6 +10,21 @@ New to investing? Start with [STARTER_GUIDE.md](STARTER_GUIDE.md).
 
 ---
 
+## Screenshots
+
+### Desktop (Dark Mode)
+![paper-kite desktop dark mode](docs/screenshots/dashboard-dark.png)
+
+### Desktop (Light Mode)
+![paper-kite desktop light mode](docs/screenshots/dashboard-light.png)
+
+### Mobile
+<p align="center">
+  <img src="docs/screenshots/mobile.png" alt="paper-kite mobile view" width="320" />
+</p>
+
+---
+
 ## Features
 
 - **Live Web Dashboard** (desktop & mobile responsive, dark/light theme):

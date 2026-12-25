@@ -18,10 +18,15 @@ New to investing? Start with [STARTER_GUIDE.md](STARTER_GUIDE.md).
 ### Desktop (Light Mode)
 ![paper-kite desktop light mode](docs/screenshots/dashboard-light.png)
 
-### Mobile
+### Mobile (Dark Mode)
 | Overview | Watchlist | Chart | Trade |
 | :---: | :---: | :---: | :---: |
-| ![Mobile Overview](docs/screenshots/mobile-overview.png) | ![Mobile Watchlist](docs/screenshots/mobile-watchlist.png) | ![Mobile Chart](docs/screenshots/mobile-chart.png) | ![Mobile Trade](docs/screenshots/mobile-trade.png) |
+| ![Mobile Overview Dark](docs/screenshots/mobile-overview.png) | ![Mobile Watchlist Dark](docs/screenshots/mobile-watchlist.png) | ![Mobile Chart Dark](docs/screenshots/mobile-chart.png) | ![Mobile Trade Dark](docs/screenshots/mobile-trade.png) |
+
+### Mobile (Light Mode)
+| Overview | Watchlist | Chart | Trade |
+| :---: | :---: | :---: | :---: |
+| ![Mobile Overview Light](docs/screenshots/mobile-overview-light.png) | ![Mobile Watchlist Light](docs/screenshots/mobile-watchlist-light.png) | ![Mobile Chart Light](docs/screenshots/mobile-chart-light.png) | ![Mobile Trade Light](docs/screenshots/mobile-trade-light.png) |
 
 ---
 

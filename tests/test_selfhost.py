@@ -18,6 +18,7 @@ import doctor
 import paper
 import providers
 import server
+import setup_wizard
 
 
 def test_validate_symbol_accepts_valid():
@@ -168,3 +169,30 @@ def test_doctor_diagnostics_flags_missing_password_and_kite(monkeypatch):
     monkeypatch.setenv("PAPER_DATA_PROVIDER", "demo")
     demo_check = doctor.check_provider(network_probe=False)
     assert demo_check["status"] == doctor.STATUS_OK
+
+
+def test_setup_wizard_writes_env_and_preserves_existing_ledger(tmp_path):
+    env_file = tmp_path / ".env"
+    setup_wizard.write_env_config(
+        host="0.0.0.0",
+        port=8810,
+        data_dir="./data",
+        provider="demo",
+        auth_mode="password",
+        password="strong-beta-password",
+        session_secret="abc123",
+        target_path=env_file,
+    )
+    text = env_file.read_text(encoding="utf-8")
+    assert "PAPER_PORT=8810" in text
+    assert "PAPER_DATA_PROVIDER=demo" in text
+    assert "PAPER_AUTH_MODE=password" in text
+    assert "PAPER_PASSWORD=strong-beta-password" in text
+    assert (env_file.stat().st_mode & 0o777) == 0o600
+
+    ledger_file = tmp_path / "data" / "paper_ledger.json"
+    assert setup_wizard.init_ledger_if_missing(500_000.0, ledger_file) is True
+    assert json.loads(ledger_file.read_text(encoding="utf-8"))["starting_cash"] == 500_000.0
+    # Second call must NOT overwrite existing ledger
+    assert setup_wizard.init_ledger_if_missing(100_000.0, ledger_file) is False
+    assert json.loads(ledger_file.read_text(encoding="utf-8"))["starting_cash"] == 500_000.0

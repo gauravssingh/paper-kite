@@ -3,9 +3,12 @@ setlocal
 cd /d "%~dp0"
 
 set CHECK_ONLY=0
+set RUN_SETUP=0
 for %%A in (%*) do (
   if "%%A"=="--check" set CHECK_ONLY=1
   if "%%A"=="--doctor" set CHECK_ONLY=1
+  if "%%A"=="--setup" set RUN_SETUP=1
+  if "%%A"=="--wizard" set RUN_SETUP=1
   if "%%A"=="--demo" set PAPER_DATA_PROVIDER=demo
 )
 
@@ -28,9 +31,10 @@ if errorlevel 1 (
   .venv\Scripts\pip install --quiet -r requirements.txt
 )
 
-if not exist ".env" if exist ".env.example" (
-  copy /y ".env.example" ".env" >nul
-  echo Created .env from .env.example
+if "%RUN_SETUP%"=="1" (
+  .venv\Scripts\python setup_wizard.py
+) else if not exist ".env" (
+  .venv\Scripts\python setup_wizard.py
 )
 
 if not exist "data" mkdir data

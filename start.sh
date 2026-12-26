@@ -4,12 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CHECK_ONLY=0
+RUN_SETUP=0
 for arg in "$@"; do
   case "$arg" in
     --check|--doctor) CHECK_ONLY=1 ;;
+    --setup|--wizard) RUN_SETUP=1 ;;
     --demo) export PAPER_DATA_PROVIDER=demo ;;
     -h|--help)
-      echo "Usage: ./start.sh [--check] [--demo]"
+      echo "Usage: ./start.sh [--setup] [--check] [--demo]"
+      echo "  --setup  Run the interactive first-time setup wizard"
       echo "  --check  Run self-diagnostics without starting the server"
       echo "  --demo   Start with offline synthetic prices (no internet needed)"
       exit 0
@@ -55,9 +58,15 @@ if ! .venv/bin/python -c "import requests" >/dev/null 2>&1; then
   .venv/bin/pip install --quiet -r requirements.txt
 fi
 
-if [ ! -f ".env" ] && [ -f ".env.example" ]; then
-  cp .env.example .env
-  echo "Created .env from .env.example (edit anytime to customize port, data source, or password)."
+if [ "$RUN_SETUP" -eq 1 ]; then
+  .venv/bin/python setup_wizard.py
+elif [ ! -f ".env" ]; then
+  if [ -t 0 ]; then
+    .venv/bin/python setup_wizard.py
+  elif [ -f ".env.example" ]; then
+    cp .env.example .env
+    echo "Created .env from .env.example (run ./start.sh --setup anytime to customize)."
+  fi
 fi
 
 mkdir -p data

@@ -734,12 +734,58 @@ if (restoreInput) {
   });
 }
 
+// First-run welcome modal (shown once when account has 0 trades)
+const welcomeModal = $("welcome-modal");
+let welcomeCash = 100000;
+function maybeShowWelcome() {
+  if (!welcomeModal || !state.data) return;
+  let seen = false;
+  try { seen = localStorage.getItem("paper_kite_onboarded") === "1"; } catch {}
+  if (seen || (state.data.trades && state.data.trades.length > 0)) return;
+  const provEl = $("welcome-provider");
+  if (provEl && state.data.provider) provEl.textContent = state.data.provider.label || state.data.provider.name;
+  welcomeCash = Number(state.data.summary?.starting_cash || 100000);
+  document.querySelectorAll(".welcome-cash-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.cash) === welcomeCash);
+  });
+  welcomeModal.classList.remove("hidden");
+}
+function closeWelcome() {
+  try { localStorage.setItem("paper_kite_onboarded", "1"); } catch {}
+  if (welcomeModal) welcomeModal.classList.add("hidden");
+}
+document.querySelectorAll(".welcome-cash-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    welcomeCash = Number(btn.dataset.cash || 100000);
+    document.querySelectorAll(".welcome-cash-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+});
+const welcomeSkip = $("welcome-skip");
+if (welcomeSkip) welcomeSkip.addEventListener("click", closeWelcome);
+const welcomeStart = $("welcome-start");
+if (welcomeStart) {
+  welcomeStart.addEventListener("click", async () => {
+    const currentStart = Number(state.data?.summary?.starting_cash || 100000);
+    if (welcomeCash !== currentStart) {
+      const res = await fetch("/api/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cash: welcomeCash }),
+      });
+      if (res.ok) await fetchState();
+    }
+    closeWelcome();
+    showToast(`Ready to trade with ${fmtINR(welcomeCash)} virtual cash`, true);
+  });
+}
+
 // Boot
 (async function boot() {
   setMobileView("overview");
   initChart();
   fetchProfile();
   await fetchState();
+  maybeShowWelcome();
   await loadCandles();
   setInterval(fetchState, 15000);
 })();

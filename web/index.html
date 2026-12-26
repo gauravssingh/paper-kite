@@ -322,6 +322,32 @@
     </aside>
   </main>
 
+  <div class="modal-backdrop hidden" id="welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+    <div class="modal welcome-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="welcome-title">Welcome to paper-kite</h2>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">Your self-hosted practice trading terminal · ₹0 at risk</p>
+        </div>
+      </div>
+      <div class="modal-body">
+        <p class="guide-p" style="margin-top:0;">
+          Active data source: <strong id="welcome-provider">Delayed · Yahoo Finance</strong>.
+          Pick your starting virtual cash below to begin practicing NSE/BSE delivery (<code>CNC</code>) trades.
+        </p>
+        <div class="welcome-cash-grid" id="welcome-cash-grid">
+          <button type="button" class="welcome-cash-btn active" data-cash="100000">₹1,00,000<span>Beginner</span></button>
+          <button type="button" class="welcome-cash-btn" data-cash="500000">₹5,00,000<span>Standard</span></button>
+          <button type="button" class="welcome-cash-btn" data-cash="1000000">₹10,00,000<span>Pro Sim</span></button>
+        </div>
+        <div class="welcome-actions">
+          <button type="button" class="btn-ghost" id="welcome-skip">Skip</button>
+          <button type="button" class="btn-submit buy" id="welcome-start">Start Paper Trading</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-backdrop hidden" id="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guide-title">
     <div class="modal">
       <div class="modal-header">

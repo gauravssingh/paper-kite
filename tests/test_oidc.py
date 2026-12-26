@@ -313,6 +313,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def live_server(monkeypatch):
     priv, jwk = _make_rsa_key()
     svc, state = _make_service(priv, jwk, extra_config={"PAPER_KITE_ALLOWED_HOSTS": ""})
+    monkeypatch.setattr(server, "AUTH_MODE", "oidc")
+    monkeypatch.setattr(server, "oidc", oidc)
     monkeypatch.setattr(server, "OIDC_SERVICE", svc)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     port = httpd.server_address[1]
@@ -385,6 +387,8 @@ def test_http_routes_and_auth_enforcement(live_server):
 
 def test_http_fail_closed_when_misconfigured(monkeypatch):
     bad_cfg = oidc.OidcConfig.from_mapping({"PAPER_KITE_OIDC_ENABLED": "true"})
+    monkeypatch.setattr(server, "AUTH_MODE", "oidc")
+    monkeypatch.setattr(server, "oidc", oidc)
     monkeypatch.setattr(server, "OIDC_SERVICE", oidc.OidcService(bad_cfg))
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     port = httpd.server_address[1]

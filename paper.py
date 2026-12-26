@@ -20,7 +20,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-LEDGER_PATH = Path(os.environ.get("PAPER_LEDGER", Path(__file__).parent / "paper_ledger.json"))
+import config
+
+config.load_all_env()
+LEDGER_PATH = config.resolve_ledger_path()
 DEFAULT_CASH = 100_000.0
 
 _AUTH_ERROR_MARKERS = (
@@ -55,10 +58,7 @@ def is_kite_auth_error(message: str) -> bool:
 
 
 def normalize_symbol(symbol: str) -> str:
-    s = symbol.strip().upper()
-    if ":" not in s:
-        return f"NSE:{s}"
-    return s
+    return config.validate_symbol(symbol)
 
 
 def split_symbol(symbol: str) -> tuple[str, str]:

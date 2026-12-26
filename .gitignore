@@ -1,5 +1,7 @@
 # Local runtime state & secrets
 paper_ledger.json
+data/
+*.tmp
 *.env
 .env
 HANDOFF.md

@@ -468,6 +468,12 @@ function renderTopMetrics() {
   const wins = sells.filter((t) => Number(t.realized_pnl) > 0).length;
 
   // Compact topbar metrics
+  const pBadge = $("provider-badge");
+  const prov = state.data.provider;
+  if (pBadge && prov) {
+    pBadge.textContent = prov.label || prov.name || "Data";
+    pBadge.className = `badge-provider ${prov.delayed ? "delayed" : "live"}`;
+  }
   $("m-equity").textContent = fmtINR(s.total_equity);
   $("m-cash").textContent = fmtINR(s.cash);
   const u = $("m-unrealized");
@@ -1515,14 +1521,25 @@ async function fetchProfile() {
     const res = await fetch("/api/me");
     if (!res.ok) return;
     const me = await res.json();
-    const displayName = me.name || me.email || "User";
-    const initials = initialsFrom(me.name, me.email);
+    const authMode = me.auth_mode || (me.oidc_enabled ? "oidc" : "none");
+    const displayName = me.name || me.email || "Local Trader";
+    const initials = initialsFrom(displayName, me.email);
     $("profile-initials").textContent = initials;
     $("pm-initials").textContent = initials;
     $("profile-label").textContent = displayName.split(" ")[0];
     $("pm-name").textContent = displayName;
-    $("pm-email").textContent = me.email || "Local session";
-    $("pm-provider").textContent = me.provider || "Pocket ID";
+    $("pm-email").textContent = me.email || (authMode === "none" ? "Local session (no login)" : "Password session");
+    $("pm-provider").textContent = me.provider || "—";
+
+    const pmMeta = $("pm-meta");
+    const pmGroupsRow = $("pm-row-groups");
+    const pmExpRow = $("pm-row-exp");
+    const pmActions = $("pm-actions");
+    if (pmMeta) pmMeta.classList.toggle("hidden", authMode === "none");
+    if (pmGroupsRow) pmGroupsRow.classList.toggle("hidden", authMode !== "oidc");
+    if (pmExpRow) pmExpRow.classList.toggle("hidden", authMode === "none");
+    if (pmActions) pmActions.classList.toggle("hidden", authMode === "none");
+
     const groupsEl = $("pm-groups");
     groupsEl.innerHTML = "";
     const groups = Array.isArray(me.groups) ? me.groups : [];
@@ -2193,6 +2210,251 @@ $("btn-reset").addEventListener("click", async () => {
   await fetchState();
 });
 
+const restoreInput = $("restore-file");
+if (restoreInput) {
+  restoreInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      if (!confirm(`Restore ledger from "${file.name}"? This replaces your current paper portfolio.`)) {
+        return;
+      }
+      const res = await fetch("/api/backup/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(json),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Restore failed");
+      showToast(`Backup restored (${data.trades} trades)`, true);
+      await fetchState();
+    } catch (err) {
+      showToast(err.message || "Invalid backup JSON", false);
+    } finally {
+      restoreInput.value = "";
+    }
+  });
+}
+
+// 4-step First-Run Setup Wizard (also re-openable from Profile menu)
+const WIZ_INSTRUMENTS = [
+  { sym: "NSE:NIFTYBEES", label: "NIFTYBEES", kind: "ETF · Nifty 50" },
+  { sym: "NSE:JUNIORBEES", label: "JUNIORBEES", kind: "ETF · Next 50" },
+  { sym: "NSE:GOLDBEES", label: "GOLDBEES", kind: "ETF · Gold" },
+  { sym: "NSE:HDFCBANK", label: "HDFCBANK", kind: "Banking" },
+  { sym: "NSE:ICICIBANK", label: "ICICIBANK", kind: "Banking" },
+  { sym: "NSE:INFY", label: "INFY", kind: "IT" },
+  { sym: "NSE:TCS", label: "TCS", kind: "IT" },
+  { sym: "NSE:RELIANCE", label: "RELIANCE", kind: "Energy / Retail" },
+  { sym: "NSE:SBIN", label: "SBIN", kind: "PSU Bank" },
+  { sym: "NSE:TATAMOTORS", label: "TATAMOTORS", kind: "Auto" },
+];
+const WIZ_PRESETS = {
+  beginner: ["NSE:NIFTYBEES", "NSE:JUNIORBEES", "NSE:GOLDBEES", "NSE:HDFCBANK", "NSE:INFY"],
+  intermediate: ["NSE:NIFTYBEES", "NSE:JUNIORBEES", "NSE:GOLDBEES", "NSE:HDFCBANK", "NSE:ICICIBANK", "NSE:INFY", "NSE:TCS", "NSE:RELIANCE"],
+  experienced: ["NSE:NIFTYBEES", "NSE:HDFCBANK", "NSE:ICICIBANK", "NSE:INFY", "NSE:TCS", "NSE:RELIANCE", "NSE:SBIN", "NSE:TATAMOTORS"],
+};
+
+const wizModal = $("welcome-modal");
+const wizState = {
+  step: 1,
+  exp: "beginner",
+  cash: 100000,
+  selected: new Set(WIZ_PRESETS.beginner),
+  authMode: "none",
+  doctorLoaded: false,
+};
+
+function renderWizChips() {
+  const wrap = $("wiz-inst-chips");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  WIZ_INSTRUMENTS.forEach((item) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `wiz-chip${wizState.selected.has(item.sym) ? " active" : ""}`;
+    btn.textContent = `${item.label} · ${item.kind}`;
+    btn.addEventListener("click", () => {
+      if (wizState.selected.has(item.sym)) wizState.selected.delete(item.sym);
+      else wizState.selected.add(item.sym);
+      renderWizChips();
+    });
+    wrap.appendChild(btn);
+  });
+}
+
+async function runWizDoctor() {
+  const list = $("wiz-hc-list");
+  if (!list) return;
+  list.innerHTML = `<div class="wiz-hc-loading">Checking Kite CLI, market data feed, Python &amp; storage…</div>`;
+  try {
+    const res = await fetch("/api/doctor");
+    const data = await res.json();
+    const checks = Array.isArray(data.checks) ? data.checks : [];
+    list.innerHTML = "";
+    checks.forEach((c) => {
+      const cls = c.status === "OK" ? "ok" : c.status === "WARN" ? "warn" : "fail";
+      const row = document.createElement("div");
+      row.className = "wiz-hc-item";
+      row.innerHTML = `
+        <span class="wiz-hc-badge ${cls}">${c.status}</span>
+        <div>
+          <div><strong>${c.name}</strong> — ${c.detail}</div>
+          ${c.fix ? `<div class="wiz-hc-fix">→ ${c.fix}</div>` : ""}
+        </div>`;
+      list.appendChild(row);
+    });
+    wizState.doctorLoaded = true;
+  } catch (err) {
+    list.innerHTML = `<div class="wiz-hc-item"><span class="wiz-hc-badge fail">FAIL</span><div>Could not run diagnostics: ${err.message}</div></div>`;
+  }
+}
+
+function setWizStep(step) {
+  wizState.step = Math.max(1, Math.min(4, step));
+  document.querySelectorAll(".wiz-pane").forEach((p) => {
+    p.classList.toggle("hidden", Number(p.dataset.pane) !== wizState.step);
+  });
+  document.querySelectorAll(".wiz-step").forEach((s) => {
+    const n = Number(s.dataset.step);
+    s.classList.toggle("active", n === wizState.step);
+    s.classList.toggle("done", n < wizState.step);
+  });
+  if ($("wiz-back")) $("wiz-back").style.visibility = wizState.step === 1 ? "hidden" : "visible";
+  if ($("wiz-step-count")) $("wiz-step-count").textContent = `Step ${wizState.step} of 4`;
+  if ($("wiz-next")) $("wiz-next").textContent = wizState.step === 4 ? "Finish Setup ✓" : "Next →";
+  if ($("wiz-error")) $("wiz-error").classList.add("hidden");
+  if (wizState.step === 3 && !wizState.doctorLoaded) runWizDoctor();
+}
+
+function openWizard() {
+  if (!wizModal) return;
+  const prof = state.data?.profile || {};
+  if ($("wiz-name") && prof.name) $("wiz-name").value = prof.name;
+  wizState.exp = prof.experience || "beginner";
+  wizState.cash = Number(state.data?.summary?.starting_cash || 100000);
+  if ($("wiz-custom-cash")) $("wiz-custom-cash").value = "";
+  document.querySelectorAll("#wiz-exp-grid .wiz-exp-card").forEach((b) => {
+    b.classList.toggle("active", b.dataset.exp === wizState.exp);
+  });
+  document.querySelectorAll(".welcome-cash-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.cash) === wizState.cash);
+  });
+  wizState.selected = new Set(WIZ_PRESETS[wizState.exp] || WIZ_PRESETS.beginner);
+  wizState.doctorLoaded = false;
+  renderWizChips();
+  setWizStep(1);
+  wizModal.classList.remove("hidden");
+}
+
+function maybeShowWelcome() {
+  if (!wizModal || !state.data) return;
+  let seen = false;
+  try { seen = localStorage.getItem("paper_kite_onboarded") === "1"; } catch {}
+  const alreadyOnboarded = Boolean(state.data.profile?.onboarded);
+  if (seen || alreadyOnboarded || (state.data.trades && state.data.trades.length > 0)) return;
+  openWizard();
+}
+
+function closeWizard() {
+  try { localStorage.setItem("paper_kite_onboarded", "1"); } catch {}
+  if (wizModal) wizModal.classList.add("hidden");
+}
+
+function showWizError(msg) {
+  const el = $("wiz-error");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = "toast error";
+  el.classList.remove("hidden");
+}
+
+document.querySelectorAll(".wiz-step").forEach((btn) => {
+  btn.addEventListener("click", () => setWizStep(Number(btn.dataset.step)));
+});
+document.querySelectorAll("#wiz-exp-grid .wiz-exp-card").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    wizState.exp = btn.dataset.exp || "beginner";
+    document.querySelectorAll("#wiz-exp-grid .wiz-exp-card").forEach((b) => b.classList.toggle("active", b === btn));
+    wizState.selected = new Set(WIZ_PRESETS[wizState.exp] || WIZ_PRESETS.beginner);
+    renderWizChips();
+  });
+});
+document.querySelectorAll(".welcome-cash-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    wizState.cash = Number(btn.dataset.cash || 100000);
+    if ($("wiz-custom-cash")) $("wiz-custom-cash").value = "";
+    document.querySelectorAll(".welcome-cash-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+});
+document.querySelectorAll("#wiz-auth-toggle .wiz-exp-card").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    wizState.authMode = btn.dataset.auth || "none";
+    document.querySelectorAll("#wiz-auth-toggle .wiz-exp-card").forEach((b) => b.classList.toggle("active", b === btn));
+    if ($("wiz-pw-fields")) $("wiz-pw-fields").classList.toggle("hidden", wizState.authMode !== "password");
+  });
+});
+if ($("wiz-recheck")) $("wiz-recheck").addEventListener("click", runWizDoctor);
+if ($("wiz-close")) $("wiz-close").addEventListener("click", closeWizard);
+if ($("wiz-back")) $("wiz-back").addEventListener("click", () => setWizStep(wizState.step - 1));
+const pmWizard = $("pm-wizard");
+if (pmWizard) {
+  pmWizard.addEventListener("click", () => {
+    closeProfileMenu();
+    openWizard();
+  });
+}
+if ($("wiz-next")) {
+  $("wiz-next").addEventListener("click", async () => {
+    if (wizState.step < 4) {
+      setWizStep(wizState.step + 1);
+      return;
+    }
+    const name = ($("wiz-name")?.value || "").trim() || "Trader";
+    const customCashRaw = parseFloat($("wiz-custom-cash")?.value || "");
+    const startingCash = !Number.isNaN(customCashRaw) && customCashRaw >= 1000 ? customCashRaw : wizState.cash;
+    const enablePw = wizState.authMode === "password";
+    const username = ($("wiz-username")?.value || name).trim();
+    const pw = $("wiz-password")?.value || "";
+    const pw2 = $("wiz-password2")?.value || "";
+    if (enablePw) {
+      if (pw.length < 6) { showWizError("Password must be at least 6 characters."); return; }
+      if (pw !== pw2) { showWizError("Passwords do not match."); return; }
+    }
+    try {
+      const res = await fetch("/api/setup/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          experience: wizState.exp,
+          starting_cash: startingCash,
+          watchlist: Array.from(wizState.selected),
+          enable_password: enablePw,
+          username,
+          password: pw,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Setup failed");
+      applyHints(wizState.exp !== "experienced");
+      closeWizard();
+      await fetchProfile();
+      await fetchState();
+      showToast(
+        data.auth_updated
+          ? `Setup complete! Password login enabled for ${username}.`
+          : `Welcome, ${name}! Ready to paper trade.`,
+        true
+      );
+    } catch (err) {
+      showWizError(err.message || "Could not save setup");
+    }
+  });
+}
+
 // Boot
 (async function boot() {
   setMobileView("overview");
@@ -2202,6 +2464,7 @@ $("btn-reset").addEventListener("click", async () => {
     openSettingsModal(location.hash.split("/")[1] || "general", false);
   }
   await fetchState();
+  maybeShowWelcome();
   await loadCandles();
   setInterval(fetchState, 15000);
 })();

@@ -27,7 +27,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=17" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
   <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
@@ -40,7 +40,8 @@
         <path d="M8 18l4 4 10-10-4-4z" fill="#3b82f6" opacity="0.85"/>
       </svg>
       <span class="brand-name">paper-kite</span>
-      <span class="badge-paper"><span class="badge-full">SIMULATION · READ-ONLY DATA</span><span class="badge-short">PAPER</span></span>
+      <span class="badge-paper"><span class="badge-full">SIMULATION · PAPER TRADING</span><span class="badge-short">PAPER</span></span>
+      <span class="badge-provider" id="provider-badge" title="Active market data source">—</span>
       <span class="market-pill closed" id="market-pill" title="NSE/BSE IST market hours">
         <i class="mp-dot"></i><span id="market-pill-text">CLOSED</span>
       </span>
@@ -84,21 +85,22 @@
               <div class="pm-email muted" id="pm-email">—</div>
             </div>
           </div>
-          <div class="pm-meta">
-            <div class="pm-row"><span>Provider</span><span id="pm-provider">Pocket ID</span></div>
-            <div class="pm-row"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
-            <div class="pm-row"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
+          <div class="pm-meta" id="pm-meta">
+            <div class="pm-row" id="pm-row-provider"><span>Provider</span><span id="pm-provider">—</span></div>
+            <div class="pm-row" id="pm-row-groups"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
+            <div class="pm-row" id="pm-row-exp"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
           </div>
           <div class="pm-links">
             <button type="button" class="pm-item" id="pm-coach-chat" role="menuitem"><span>Ask Coach</span><span class="pm-state">Chat</span></button>
             <button type="button" class="pm-item" id="pm-settings" role="menuitem"><span>⚙ Settings &amp; MCP</span><span class="pm-state">Open</span></button>
           </div>
           <div class="pm-prefs">
+            <button type="button" class="pm-item" id="pm-wizard"><span>⚙ Setup Wizard</span><span class="pm-state">Run</span></button>
             <button type="button" class="pm-item" id="pm-hints"><span>💡 Hints</span><span class="pm-state" id="pm-hints-state">On</span></button>
             <button type="button" class="pm-item" id="pm-guide"><span>? Beginner Guide</span><span class="pm-state">Open</span></button>
             <button type="button" class="pm-item" id="pm-theme"><span id="pm-theme-label">☀ Light Mode</span><span class="pm-state" id="pm-theme-state">Dark</span></button>
           </div>
-          <div class="pm-actions">
+          <div class="pm-actions" id="pm-actions">
             <a class="pm-logout" href="/auth/logout" role="menuitem">Sign out</a>
           </div>
         </div>
@@ -419,6 +421,14 @@
             <div class="breakdown-title">Portfolio Allocation Breakdown</div>
             <div id="breakdown-list" class="breakdown-list"></div>
           </div>
+          <div class="backup-box">
+            <span class="backup-label">Portfolio Backup</span>
+            <a class="btn-ghost" href="/api/backup" download="paper-kite-backup.json">↓ Export JSON</a>
+            <label class="btn-ghost" style="cursor:pointer;">
+              ↑ Restore JSON
+              <input type="file" id="restore-file" accept="application/json,.json" hidden />
+            </label>
+          </div>
           <div class="reset-box">
             <label>Reset virtual account to ₹</label>
             <input type="number" id="reset-cash" value="100000" min="1000" step="1000" />
@@ -521,6 +531,122 @@
     </aside>
   </main>
 
+  <div class="modal-backdrop hidden" id="welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+    <div class="modal wizard-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="welcome-title">Setup Wizard — paper-kite</h2>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">Quick 4-step setup · ₹0 at risk · Self-hosted</p>
+        </div>
+        <button type="button" class="btn-ghost" id="wiz-close" aria-label="Close wizard">Skip</button>
+      </div>
+
+      <div class="wiz-stepper" id="wiz-stepper">
+        <button type="button" class="wiz-step active" data-step="1"><span>1</span> About You</button>
+        <button type="button" class="wiz-step" data-step="2"><span>2</span> Starter Pack</button>
+        <button type="button" class="wiz-step" data-step="3"><span>3</span> Health Check</button>
+        <button type="button" class="wiz-step" data-step="4"><span>4</span> Security</button>
+      </div>
+
+      <div class="modal-body wiz-body">
+        <!-- STEP 1: User info & experience -->
+        <section class="wiz-pane" data-pane="1">
+          <p class="wiz-lead">Tell us a bit about you so we can tailor beginner hints and starter symbols.</p>
+          <div class="field">
+            <label for="wiz-name">Your Name</label>
+            <input type="text" id="wiz-name" placeholder="e.g. Rohan" maxlength="60" />
+          </div>
+          <label class="wiz-label">Trading Experience</label>
+          <div class="wiz-exp-grid" id="wiz-exp-grid">
+            <button type="button" class="wiz-exp-card active" data-exp="beginner">
+              <strong>Beginner</strong>
+              <span>New to investing · Hints ON &amp; core ETFs</span>
+            </button>
+            <button type="button" class="wiz-exp-card" data-exp="intermediate">
+              <strong>Intermediate</strong>
+              <span>Know CNC &amp; charts · Balanced mix</span>
+            </button>
+            <button type="button" class="wiz-exp-card" data-exp="experienced">
+              <strong>Experienced</strong>
+              <span>Active trader · Clean UI, Hints OFF</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- STEP 2: Starting cash & starter instruments -->
+        <section class="wiz-pane hidden" data-pane="2">
+          <label class="wiz-label">Starting Virtual Cash (paper money)</label>
+          <div class="welcome-cash-grid" id="welcome-cash-grid">
+            <button type="button" class="welcome-cash-btn active" data-cash="100000">₹1,00,000<span>Beginner</span></button>
+            <button type="button" class="welcome-cash-btn" data-cash="500000">₹5,00,000<span>Standard</span></button>
+            <button type="button" class="welcome-cash-btn" data-cash="1000000">₹10,00,000<span>Pro Sim</span></button>
+          </div>
+          <div class="field" style="margin-bottom:14px;">
+            <label for="wiz-custom-cash">Or custom amount (₹)</label>
+            <input type="number" id="wiz-custom-cash" min="1000" step="1000" placeholder="100000" />
+          </div>
+          <label class="wiz-label">Starter Instruments for Your Watchlist</label>
+          <div class="wiz-chips" id="wiz-inst-chips"></div>
+          <p class="wiz-hint">You can add or remove any NSE/BSE symbol later from the Watchlist.</p>
+        </section>
+
+        <!-- STEP 3: Live Health Check (Kite / Yahoo / Dependencies) -->
+        <section class="wiz-pane hidden" data-pane="3">
+          <div class="wiz-hc-head">
+            <div>
+              <strong>Connectivity &amp; System Health</strong>
+              <div class="wiz-hint" style="margin:2px 0 0;">Live check of Kite CLI, market data feed, Python &amp; storage.</div>
+            </div>
+            <button type="button" class="btn-ghost" id="wiz-recheck">↻ Re-check</button>
+          </div>
+          <div class="wiz-hc-list" id="wiz-hc-list">
+            <div class="wiz-hc-loading">Running diagnostics…</div>
+          </div>
+        </section>
+
+        <!-- STEP 4: Optional Username & Password -->
+        <section class="wiz-pane hidden" data-pane="4">
+          <p class="wiz-lead">Protect this dashboard with a login if you access it over LAN or a server.</p>
+          <div class="wiz-auth-toggle" id="wiz-auth-toggle">
+            <button type="button" class="wiz-exp-card active" data-auth="none">
+              <strong>Local-only (No login)</strong>
+              <span>Best for personal use on this computer</span>
+            </button>
+            <button type="button" class="wiz-exp-card" data-auth="password">
+              <strong>Username &amp; Password</strong>
+              <span>Recommended for Wi-Fi / LAN / VPS hosting</span>
+            </button>
+          </div>
+          <div id="wiz-pw-fields" class="hidden" style="margin-top:12px;">
+            <div class="field">
+              <label for="wiz-username">Username</label>
+              <input type="text" id="wiz-username" placeholder="e.g. rohan" autocomplete="username" />
+            </div>
+            <div class="field-row" style="margin-top:8px;">
+              <div class="field">
+                <label for="wiz-password">Password (min 6 chars)</label>
+                <input type="password" id="wiz-password" autocomplete="new-password" />
+              </div>
+              <div class="field">
+                <label for="wiz-password2">Confirm Password</label>
+                <input type="password" id="wiz-password2" autocomplete="new-password" />
+              </div>
+            </div>
+          </div>
+          <div class="toast hidden" id="wiz-error" style="margin-top:10px;"></div>
+        </section>
+      </div>
+
+      <div class="wiz-footer">
+        <button type="button" class="btn-ghost" id="wiz-back">← Back</button>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="wiz-step-count muted" id="wiz-step-count">Step 1 of 4</span>
+          <button type="button" class="btn-submit buy" id="wiz-next">Next →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-backdrop hidden" id="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guide-title">
     <div class="modal">
       <div class="modal-header">
@@ -534,11 +660,10 @@
       <div class="modal-body">
         <div class="guide-banner">
           <div>
-            <div class="guide-banner-title">● Data Source: Real Zerodha Kite (Read-Only)</div>
+            <div class="guide-banner-title">● Zero-Risk Simulation · Pluggable Data Sources</div>
             <div class="guide-banner-sub">
-              Prices, charts, circuit limits, and charges come directly from your logged-in <code>kite</code> CLI session:
-              <code>kite market quote</code> (LTP/OHLC), <code>kite historical candles</code> (charts), and
-              <code>kite margins charges</code> (STT, stamp duty, GST, exchange/SEBI fees).
+              <code>paper-kite</code> runs out of the box with <strong>Delayed Yahoo Finance</strong> NSE/BSE data (no API key or login needed) or offline <strong>Demo Mode</strong>.
+              Power users can optionally switch to <code>PAPER_DATA_PROVIDER=kite</code> for live read-only Zerodha <code>kite</code> CLI quotes.
               <strong>No real orders, GTTs, or alerts are ever placed.</strong>
             </div>
             <div class="guide-banner-sub" style="margin-top:6px;">
@@ -1057,6 +1182,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=17"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

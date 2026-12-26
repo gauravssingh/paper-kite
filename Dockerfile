@@ -11,7 +11,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY paper.py server.py config.py providers.py auth.py oidc.py ./
+COPY paper.py server.py config.py providers.py auth.py oidc.py doctor.py ./
 COPY web ./web
 
 RUN useradd --create-home --shell /bin/sh paper \

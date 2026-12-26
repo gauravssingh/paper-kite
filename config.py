@@ -37,7 +37,7 @@ def parse_env_file(path: Path, *, override: bool = False) -> bool:
 
 
 def load_all_env() -> None:
-    """Load local `.env` first, then optional legacy OIDC env file."""
+    """Load local `.env` first, then optional legacy OIDC env file ONLY when requested."""
     env_override = os.environ.get("PAPER_ENV_FILE")
     if env_override:
         parse_env_file(Path(env_override))
@@ -45,9 +45,11 @@ def load_all_env() -> None:
         parse_env_file(DEFAULT_LOCAL_ENV_FILE)
 
     oidc_env = os.environ.get("PAPER_KITE_OIDC_ENV_FILE")
+    explicit_oidc = os.environ.get("PAPER_AUTH_MODE", "").strip().lower() == "oidc"
+    legacy_flag = os.environ.get("PAPER_KITE_OIDC_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
     if oidc_env:
         parse_env_file(Path(oidc_env))
-    elif LEGACY_OIDC_ENV_FILE.is_file():
+    elif (explicit_oidc or legacy_flag) and LEGACY_OIDC_ENV_FILE.is_file():
         parse_env_file(LEGACY_OIDC_ENV_FILE)
 
 

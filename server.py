@@ -885,7 +885,17 @@ def main() -> None:
             "Set PAPER_AUTH_MODE=password and PAPER_PASSWORD for LAN/cloud hosting.",
             file=sys.stderr,
         )
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (48, 98):  # EADDRINUSE on macOS / Linux
+            print(
+                f"[FAIL] Port {PORT} is already in use on {HOST}.\n"
+                f"       Stop the other process or run: PAPER_PORT={PORT + 1} python server.py",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        raise
 
     def _shutdown(signum: int, _frame: Any) -> None:
         print("\nShutting down cleanly...")

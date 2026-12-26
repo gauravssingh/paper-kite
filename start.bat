@@ -2,9 +2,17 @@
 setlocal
 cd /d "%~dp0"
 
+set CHECK_ONLY=0
+for %%A in (%*) do (
+  if "%%A"=="--check" set CHECK_ONLY=1
+  if "%%A"=="--doctor" set CHECK_ONLY=1
+  if "%%A"=="--demo" set PAPER_DATA_PROVIDER=demo
+)
+
 where python >nul 2>nul
 if errorlevel 1 (
-  echo error: python is required (3.10+). Install from https://www.python.org/downloads/
+  echo [FAIL] python is not installed.
+  echo        Install Python 3.10+ from https://www.python.org/downloads/ ^(check "Add Python to PATH"^).
   exit /b 1
 )
 
@@ -15,7 +23,7 @@ if not exist ".venv" (
 
 .venv\Scripts\python -c "import requests" >nul 2>nul
 if errorlevel 1 (
-  echo Installing core dependencies...
+  echo Installing core dependencies ^(requests^)...
   .venv\Scripts\pip install --quiet --upgrade pip
   .venv\Scripts\pip install --quiet -r requirements.txt
 )
@@ -28,5 +36,10 @@ if not exist ".env" if exist ".env.example" (
 if not exist "data" mkdir data
 
 echo.
-echo Starting paper-kite...
+.venv\Scripts\python doctor.py
+if errorlevel 1 exit /b 1
+
+if "%CHECK_ONLY%"=="1" exit /b 0
+
+echo.
 .venv\Scripts\python server.py

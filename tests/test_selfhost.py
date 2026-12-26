@@ -14,6 +14,7 @@ import pytest
 
 import auth
 import config
+import doctor
 import paper
 import providers
 import server
@@ -145,3 +146,25 @@ def test_http_demo_mode_backup_restore_and_logout(tmp_path, monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_doctor_diagnostics_flags_missing_password_and_kite(monkeypatch):
+    monkeypatch.setenv("PAPER_AUTH_MODE", "password")
+    monkeypatch.setenv("PAPER_PASSWORD", "")
+    auth_check = doctor.check_auth("127.0.0.1")
+    assert auth_check["status"] == doctor.STATUS_FAIL
+    assert "PAPER_PASSWORD" in auth_check["fix"]
+
+    monkeypatch.setenv("PAPER_AUTH_MODE", "none")
+    warn_check = doctor.check_auth("0.0.0.0")
+    assert warn_check["status"] == doctor.STATUS_WARN
+
+    monkeypatch.setenv("PAPER_DATA_PROVIDER", "kite")
+    monkeypatch.setattr(doctor.shutil, "which", lambda _name: None)
+    kite_check = doctor.check_provider(network_probe=False)
+    assert kite_check["status"] == doctor.STATUS_FAIL
+    assert "yahoo" in kite_check["fix"]
+
+    monkeypatch.setenv("PAPER_DATA_PROVIDER", "demo")
+    demo_check = doctor.check_provider(network_probe=False)
+    assert demo_check["status"] == doctor.STATUS_OK

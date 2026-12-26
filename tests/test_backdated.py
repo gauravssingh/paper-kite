@@ -64,11 +64,11 @@ def test_backdated_buy_recomputes_later_sell_avg_and_pnl(isolated_env: Path):
     )
     assert res1["trade"]["id"] == 1
 
-    # Sell 10 @ 320 today -> realized = (320 - 300)*10 - 3.20 = 196.80
+    # Sell 10 @ 320 today -> fee-inclusive cost = 3003.00, net proceeds = 3196.80 -> realized = 193.80
     res2 = server.execute_paper_order(
         {"symbol": "NSE:NIFTYBEES", "side": "SELL", "qty": 10, "price": 320.0, "order_type": "LIMIT_SIM"}
     )
-    assert res2["trade"]["realized_pnl"] == pytest.approx(196.80, abs=0.01)
+    assert res2["trade"]["realized_pnl"] == pytest.approx(193.80, abs=0.01)
 
     # Now insert a backdated BUY of 10 @ 250 on 2026-10-01 (earlier than both!)
     res3 = server.execute_paper_order(
@@ -89,14 +89,14 @@ def test_backdated_buy_recomputes_later_sell_avg_and_pnl(isolated_env: Path):
     ledger = paper.load_ledger()
     assert len(ledger["trades"]) == 3
     assert [t["id"] for t in ledger["trades"]] == [1, 2, 3]
-    # Avg price before sell = (250*10 + 300*10)/20 = 275.0
-    # Sell 10 @ 320 -> realized = (320 - 275)*10 - 3.20 = 446.80
+    # Fee-inclusive cost for 20 shares = 2502.50 + 3003.00 = 5505.50 -> avg_price = 275.275
+    # Sell 10 @ 320 -> proceeds 3196.80 - sold basis 2752.75 = 444.05
     sell_trade = ledger["trades"][2]
     assert sell_trade["side"] == "SELL"
-    assert sell_trade["realized_pnl"] == pytest.approx(446.80, abs=0.01)
-    assert ledger["realized_pnl"] == pytest.approx(446.80, abs=0.01)
+    assert sell_trade["realized_pnl"] == pytest.approx(444.05, abs=0.01)
+    assert ledger["realized_pnl"] == pytest.approx(444.05, abs=0.01)
     assert ledger["holdings"]["NSE:NIFTYBEES"]["qty"] == 10
-    assert ledger["holdings"]["NSE:NIFTYBEES"]["avg_price"] == pytest.approx(275.0, abs=0.01)
+    assert ledger["holdings"]["NSE:NIFTYBEES"]["avg_price"] == pytest.approx(275.275, abs=0.01)
 
 
 def test_backdated_sell_before_buy_rejected(isolated_env: Path):

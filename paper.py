@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import math
 import os
 import subprocess
 import sys
@@ -104,6 +106,13 @@ def fetch_ltps(symbols: list[str]) -> dict[str, float]:
 def fetch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
     norm = [normalize_symbol(s) for s in symbols]
     return run_kite_json(["market", "quote", *norm])
+
+
+def get_market_provider() -> Any:
+    """Return the configured MarketDataProvider from providers.py (auto/yahoo/demo/kite)."""
+    import providers
+
+    return providers.create_provider()
 
 
 def fetch_charges(symbol: str, side: str, qty: int, price: float) -> dict[str, Any]:
@@ -209,14 +218,86 @@ def parse_trade_date(raw: str | None) -> tuple[str, bool]:
     return parsed.isoformat(timespec="seconds"), parsed.date() < now_ist.date()
 
 
-def recompute_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
-    """Chronologically replay all trades from starting_cash.
+_Q2 = Decimal("0.01")
+_Q4 = Decimal("0.0001")
 
-    Sorts trades by (timestamp, original_index), validates sufficient cash and
-    holdings at each step, and recalculates cash, holdings, avg_price,
-    realized_pnl, total_charges, and sequential trade IDs.
+
+def _to_dec(val: Any, label: str = "value") -> Decimal:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{label} must be a finite number.")
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"{label} must be a finite number.") from exc
+    if not d.is_finite():
+        raise ValueError(f"{label} must be finite (no NaN/Infinity).")
+    return d
+
+
+def _round2(d: Decimal) -> Decimal:
+    return d.quantize(_Q2, rounding=ROUND_HALF_UP)
+
+
+def _round4(d: Decimal) -> Decimal:
+    return d.quantize(_Q4, rounding=ROUND_HALF_UP)
+
+
+def validate_side(raw: Any) -> str:
+    side = str(raw or "").strip().upper()
+    if side not in ("BUY", "SELL"):
+        raise ValueError(f"Unsupported trade side '{side}'. Must be BUY or SELL.")
+    return side
+
+
+def validate_qty(raw: Any, label: str = "Quantity") -> int:
+    if isinstance(raw, bool) or raw is None or str(raw).strip() == "":
+        raise ValueError(f"{label} must be a positive integer.")
+    if isinstance(raw, int):
+        qty = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"{label} must be a whole positive integer (got {raw}).")
+        qty = int(raw)
+    else:
+        text = str(raw).strip()
+        if not text.isdigit():
+            raise ValueError(f"{label} must be a positive integer (got '{text}').")
+        qty = int(text)
+    if qty <= 0:
+        raise ValueError(f"{label} must be greater than 0.")
+    return qty
+
+
+def validate_price(raw: Any, label: str = "Price") -> float:
+    d = _to_dec(raw, label)
+    if d <= 0:
+        raise ValueError(f"{label} must be greater than 0.")
+    return float(_round2(d))
+
+
+def validate_charges(raw: Any, label: str = "Charges") -> float:
+    d = _to_dec(raw, label)
+    if d < 0:
+        raise ValueError(f"{label} cannot be negative.")
+    return float(_round2(d))
+
+
+def recompute_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
+    """Chronologically replay all trades from starting_cash using Decimal math.
+
+    Accounting policy (fee-inclusive weighted-average cost basis):
+      - BUY:  total_cost = gross + charges. Cash decreases by total_cost.
+              Holding cost basis increases by total_cost, so avg_price includes
+              buy-side charges proportionally.
+      - SELL: net_proceeds = gross - charges. Cost basis sold is allocated
+              proportionally from remaining holding cost basis.
+              realized_pnl = net_proceeds - cost_basis_sold.
+      - Invariant after every trade:
+              cash + sum(holding.cost_basis) == starting_cash + realized_pnl
     """
-    starting_cash = round(float(ledger.get("starting_cash", DEFAULT_CASH)), 2)
+    starting_cash = _round2(_to_dec(ledger.get("starting_cash", DEFAULT_CASH), "starting_cash"))
+    if starting_cash <= 0:
+        raise ValueError("starting_cash must be greater than 0.")
     raw_trades = list(ledger.get("trades", []))
     indexed = sorted(
         enumerate(raw_trades),
@@ -224,75 +305,88 @@ def recompute_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
     )
 
     cash = starting_cash
-    realized_total = 0.0
-    charges_total = 0.0
+    realized_total = Decimal("0.00")
+    charges_total = Decimal("0.00")
     holdings: dict[str, dict[str, Any]] = {}
     replayed: list[dict[str, Any]] = []
 
     for new_id, (_orig_idx, orig_trade) in enumerate(indexed, start=1):
         t = dict(orig_trade)
         sym = normalize_symbol(str(t["symbol"]))
-        side = str(t["side"]).upper()
-        qty = int(t["qty"])
-        price = float(t["price"])
-        gross = round(float(t.get("gross", price * qty)), 2)
-        charges = round(float(t.get("charges", 0.0)), 2)
+        side = validate_side(t.get("side"))
+        qty = validate_qty(t.get("qty"), "qty")
+        price = _round2(_to_dec(t.get("price"), "price"))
+        if price <= 0:
+            raise ValueError("price must be greater than 0.")
+        gross = _round2(_to_dec(t.get("gross", price * qty), "gross"))
+        charges = _round2(_to_dec(t.get("charges", 0), "charges"))
+        if charges < 0:
+            raise ValueError("charges cannot be negative.")
         ts_label = str(t.get("timestamp", ""))[:10] or "unknown date"
 
         if side == "BUY":
-            total_cost = round(gross + charges, 2)
-            if total_cost > cash + 1e-6:
+            total_cost = _round2(gross + charges)
+            if total_cost > cash + Decimal("0.0001"):
                 raise ValueError(
                     f"Insufficient virtual cash on {ts_label} for {sym}. "
-                    f"Need {fmt_inr(total_cost)} (gross {fmt_inr(gross)} + charges {fmt_inr(charges)}), "
-                    f"have {fmt_inr(cash)}."
+                    f"Need {fmt_inr(float(total_cost))} (gross {fmt_inr(float(gross))} + charges {fmt_inr(float(charges))}), "
+                    f"have {fmt_inr(float(cash))}."
                 )
-            existing = holdings.get(sym, {"qty": 0, "avg_price": 0.0})
+            existing = holdings.get(sym, {"qty": 0, "cost_basis": Decimal("0.00")})
             new_qty = existing["qty"] + qty
-            new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
-            holdings[sym] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
-            cash = round(cash - total_cost, 2)
+            new_basis = _round2(existing["cost_basis"] + total_cost)
+            holdings[sym] = {"qty": new_qty, "cost_basis": new_basis}
+            cash = _round2(cash - total_cost)
             net = -total_cost
-            realized = 0.0
-        elif side == "SELL":
+            realized = Decimal("0.00")
+        else:
             existing = holdings.get(sym)
             if not existing or existing["qty"] < qty:
                 owned = existing["qty"] if existing else 0
                 raise ValueError(
                     f"Insufficient holdings for {sym} on {ts_label}. Own {owned}, tried to sell {qty}."
                 )
-            proceeds = round(gross - charges, 2)
-            cost_basis = existing["avg_price"] * qty
-            realized = round(gross - cost_basis - charges, 2)
-            remaining = existing["qty"] - qty
-            if remaining == 0:
+            proceeds = _round2(gross - charges)
+            if qty == existing["qty"]:
+                sold_basis = existing["cost_basis"]
                 del holdings[sym]
             else:
-                existing["qty"] = remaining
-            cash = round(cash + proceeds, 2)
-            realized_total = round(realized_total + realized, 2)
+                sold_basis = _round2(existing["cost_basis"] * Decimal(qty) / Decimal(existing["qty"]))
+                existing["qty"] -= qty
+                existing["cost_basis"] = _round2(existing["cost_basis"] - sold_basis)
+            realized = _round2(proceeds - sold_basis)
+            cash = _round2(cash + proceeds)
+            realized_total = _round2(realized_total + realized)
             net = proceeds
-        else:
-            raise ValueError(f"Unsupported trade side '{side}'.")
 
-        charges_total = round(charges_total + charges, 2)
+        charges_total = _round2(charges_total + charges)
         t["id"] = new_id
         t["symbol"] = sym
         t["side"] = side
         t["qty"] = qty
-        t["price"] = round(price, 2)
-        t["gross"] = gross
-        t["charges"] = charges
-        t["net"] = net
-        t["realized_pnl"] = realized
+        t["price"] = float(price)
+        t["gross"] = float(gross)
+        t["charges"] = float(charges)
+        t["net"] = float(net)
+        t["realized_pnl"] = float(realized)
         replayed.append(t)
 
+    serialized_holdings: dict[str, dict[str, Any]] = {}
+    for sym, pos in holdings.items():
+        q = pos["qty"]
+        basis = pos["cost_basis"]
+        serialized_holdings[sym] = {
+            "qty": q,
+            "avg_price": float(_round4(basis / Decimal(q))),
+            "cost_basis": float(basis),
+        }
+
     updated = dict(ledger)
-    updated["starting_cash"] = starting_cash
-    updated["cash"] = cash
-    updated["realized_pnl"] = realized_total
-    updated["total_charges"] = charges_total
-    updated["holdings"] = holdings
+    updated["starting_cash"] = float(starting_cash)
+    updated["cash"] = float(cash)
+    updated["realized_pnl"] = float(realized_total)
+    updated["total_charges"] = float(charges_total)
+    updated["holdings"] = serialized_holdings
     updated["trades"] = replayed
     return updated
 

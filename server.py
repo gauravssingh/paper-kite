@@ -578,25 +578,37 @@ def _build_trades_csv() -> str:
 
 
 def process_pending_orders(quotes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Evaluate open LIMIT/SL pending orders against live quotes and fill triggered ones."""
+    """Atomically claim and evaluate open LIMIT/SL pending orders against quotes.
+
+    Uses an explicit state transition (OPEN -> PROCESSING -> FILLED / OPEN / REJECTED)
+    under _lock so concurrent requests can never double-fill the same pending order.
+    """
+    if not quotes:
+        return []
+
+    claimed: list[tuple[dict[str, Any], float]] = []
     with _lock:
         ledger = paper.load_ledger()
         pending = list(ledger.get("pending_orders", []))
-    if not pending or not quotes:
-        return []
-
-    to_fill: list[tuple[dict[str, Any], float]] = []
-    for order in pending:
-        if order.get("status", "OPEN") != "OPEN":
-            continue
-        sym = paper.normalize_symbol(str(order.get("symbol", "")))
-        q = quotes.get(sym)
-        ltp = float(q.get("last_price", 0.0) or 0.0) if q else 0.0
-        if _should_trigger_pending(order, ltp):
-            to_fill.append((order, ltp))
+        if not pending:
+            return []
+        changed = False
+        for order in pending:
+            if order.get("status", "OPEN") != "OPEN":
+                continue
+            sym = paper.normalize_symbol(str(order.get("symbol", "")))
+            q = quotes.get(sym)
+            ltp = float(q.get("last_price", 0.0) or 0.0) if q else 0.0
+            if _should_trigger_pending(order, ltp):
+                order["status"] = "PROCESSING"
+                claimed.append((dict(order), ltp))
+                changed = True
+        if changed:
+            ledger["pending_orders"] = pending
+            paper.save_ledger(ledger)
 
     filled: list[dict[str, Any]] = []
-    for order, ltp in to_fill:
+    for order, ltp in claimed:
         try:
             res = execute_paper_order(
                 {
@@ -613,11 +625,20 @@ def process_pending_orders(quotes: dict[str, dict[str, Any]]) -> list[dict[str, 
             filled.append(res["trade"])
             with _lock:
                 ledger = paper.load_ledger()
-                ledger["pending_orders"] = [o for o in ledger.get("pending_orders", []) if o.get("id") != order["id"]]
+                ledger["pending_orders"] = [
+                    o for o in ledger.get("pending_orders", []) if o.get("id") != order["id"]
+                ]
                 paper.save_ledger(ledger)
-        except Exception:
-            # Keep order open if cash/holdings check fails at trigger time
-            continue
+        except Exception as exc:
+            # Release claim back to OPEN on retryable cash/holdings errors so later ticks can retry.
+            with _lock:
+                ledger = paper.load_ledger()
+                for o in ledger.get("pending_orders", []):
+                    if o.get("id") == order["id"] and o.get("status") == "PROCESSING":
+                        o["status"] = "OPEN"
+                        o["last_error"] = str(exc)[:200]
+                        break
+                paper.save_ledger(ledger)
     return filled
 
 
@@ -827,7 +848,7 @@ def resolve_historical_price(symbol: str, trade_date: str) -> dict[str, Any]:
 
 def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     sym = paper.normalize_symbol(str(payload.get("symbol", "")))
-    side = str(payload.get("side", "")).upper()
+    side = paper.validate_side(payload.get("side"))
     order_type = str(payload.get("order_type", "") or "").upper()
     note = str(payload.get("note", "") or "").strip()
     tag = _normalize_tag(payload.get("tag", ""))
@@ -837,14 +858,7 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     timestamp, is_backdated = paper.parse_trade_date(
         str(raw_trade_date).strip() if raw_trade_date is not None and str(raw_trade_date).strip() != "" else None
     )
-    try:
-        qty = int(payload.get("qty", 0))
-    except (TypeError, ValueError):
-        raise ValueError("Quantity must be a positive integer.")
-    if side not in {"BUY", "SELL"}:
-        raise ValueError("Side must be BUY or SELL.")
-    if qty <= 0:
-        raise ValueError("Quantity must be greater than 0.")
+    qty = paper.validate_qty(payload.get("qty"))
 
     raw_price = payload.get("price")
 
@@ -854,9 +868,7 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Backdated trade dates cannot be used with pending {order_type} orders.")
         if raw_price is None or str(raw_price).strip() == "":
             raise ValueError(f"Target price is required for {order_type} orders.")
-        target = float(raw_price)
-        if target <= 0:
-            raise ValueError("Target price must be greater than 0.")
+        target = paper.validate_price(raw_price, "Target price")
         with _lock:
             ledger = paper.load_ledger()
             if side == "SELL":
@@ -882,9 +894,7 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         return {"pending_order": order, "status": "PENDING"}
 
     if raw_price is not None and str(raw_price).strip() != "":
-        price = float(raw_price)
-        if price <= 0:
-            raise ValueError("Price must be greater than 0.")
+        price = paper.validate_price(raw_price, "Price")
         default_src = "backdated_manual" if is_backdated else "limit_sim"
         price_source = str(payload.get("_price_source") or default_src)
     elif is_backdated:

@@ -540,18 +540,13 @@ def place_paper_order(
         trade_date: Optional backdated trade date in YYYY-MM-DD (IST) format. Replays the ledger chronologically.
     """
     norm = paper.normalize_symbol(symbol)
-    norm_side = side.upper()
-    if norm_side not in {"BUY", "SELL"}:
-        raise ValueError("side must be BUY or SELL.")
-    if qty <= 0:
-        raise ValueError("qty must be a positive integer.")
+    norm_side = paper.validate_side(side)
+    qty = paper.validate_qty(qty, "qty")
 
     timestamp, is_backdated = paper.parse_trade_date(trade_date)
 
     if price is not None:
-        if price <= 0:
-            raise ValueError("price must be > 0.")
-        fill_price = float(price)
+        fill_price = paper.validate_price(price, "price")
         price_source = "backdated_manual" if is_backdated else "limit_sim"
     elif is_backdated:
         target_day = timestamp[:10]

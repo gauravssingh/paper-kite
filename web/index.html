@@ -316,7 +316,7 @@
         </div>
 
         <div class="tab-body hidden" id="tab-pending">
-          <div class="hint hint-inline">Open <b>LIMIT</b> and <b>Stop-Loss (SL)</b> orders auto-fill when live Kite LTP crosses your target price.</div>
+          <div class="hint hint-inline">Open <b>LIMIT</b> and <b>Stop-Loss (SL)</b> orders auto-fill when the active provider quote crosses your target price.</div>
           <div class="table-scroll">
           <table class="data-table data-table-pending">
             <thead>
@@ -537,7 +537,7 @@
         <div class="field">
           <label for="order-type">Order Type</label>
           <select id="order-type">
-            <option value="MARKET">Market (Live Kite LTP)</option>
+            <option value="MARKET">Market (Current Provider Quote)</option>
             <option value="LIMIT_SIM">Custom Test Price (Instant)</option>
             <option value="LIMIT">Limit (Pending Auto-Fill)</option>
             <option value="SL">Stop-Loss (Pending Auto-Fill)</option>
@@ -587,7 +587,7 @@
             <input type="text" id="order-note" placeholder="Why this trade?" />
           </div>
         </div>
-        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage on Zerodha). Use <i>Limit / Stop-Loss</i> to queue pending orders that auto-fill on live LTP.</div>
+        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage estimate). Use <i>Limit / Stop-Loss</i> to queue pending orders that auto-fill on incoming quotes.</div>
 
         <div class="estimate-box mono">
           <div class="est-row"><span>Order Value</span><span id="est-gross">₹0.00</span></div>
@@ -617,7 +617,7 @@
         <div class="toast hidden" id="ticket-toast"></div>
       </div>
       <div class="ticket-footer">
-        No real orders are placed. Uses live Zerodha Kite market data &amp; exact CNC charge estimates.
+        No real orders are placed. Uses active market-data provider quotes &amp; CNC charge estimates.
       </div>
     </aside>
   </main>
@@ -791,7 +791,7 @@
       <div class="modal-header">
         <div>
           <h2 id="guide-title">paper-kite — Beginner User Guide</h2>
-          <p class="muted" style="margin:2px 0 0;font-size:12px;">Safe simulated investing powered by real Zerodha Kite data</p>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">Safe simulated investing with your configured market-data provider</p>
         </div>
         <button class="btn-ghost" id="guide-close" aria-label="Close guide">✕ Close</button>
       </div>
@@ -893,7 +893,7 @@
             <div class="s-card">
               <div class="s-label">Trading Mode</div>
               <div class="s-val" id="sg-mode">PAPER_TRADING</div>
-              <div class="s-sub">Virtual funds only · Read-only Kite data</div>
+              <div class="s-sub">Virtual funds only · Read-only market data</div>
             </div>
             <div class="s-card">
               <div class="s-label">Starting Capital</div>
@@ -936,7 +936,7 @@
           <div class="guide-banner" style="margin-bottom:12px;">
             <div class="guide-banner-title">● Phase 1: Rule-Based Trading Coach (Zero Cost)</div>
             <div class="guide-banner-sub">
-              Checks position sizing, fee drag, market hours, RSI stretch, and journal discipline using your live Kite data.
+              Checks position sizing, fee drag, market hours, RSI stretch, and journal discipline using your configured market-data provider.
               Tune your guardrails below. Conversational chat powered by <strong>OpenRouter (DeepSeek)</strong> plugs in during Phase 2.
             </div>
           </div>
@@ -1122,7 +1122,7 @@
             <div class="s-card">
               <div class="s-label">Capabilities</div>
               <div class="s-val mono" id="mcp-caps">—</div>
-              <div class="s-sub">Read-only Kite CLI · dry_run enabled</div>
+              <div class="s-sub">Read-only market data · dry_run enabled</div>
             </div>
             <div class="s-card">
               <div class="s-label">Local Probe</div>
@@ -1223,7 +1223,7 @@
         <!-- TAB: Auth & Security -->
         <section class="stab-pane hidden" id="stab-auth">
           <div class="guide-banner" style="margin-bottom:12px;">
-            <div class="guide-banner-title">● Safety Guarantee: Read-Only Zerodha Kite CLI</div>
+            <div class="guide-banner-title">● Safety Guarantee: Simulation Only (No Real Orders)</div>
             <div class="guide-banner-sub">
               Both the web dashboard and MCP server only call <code>market quote</code>, <code>market ltp</code>, <code>historical candles</code>, and <code>margins charges</code>.
               No real orders, GTTs, or alerts are ever placed. Secrets are never returned by API endpoints.

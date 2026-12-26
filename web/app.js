@@ -612,12 +612,13 @@ function renderTopMetrics() {
   const sells = trades.filter((t) => t.side === "SELL");
   const wins = sells.filter((t) => Number(t.realized_pnl) > 0).length;
 
-  // Compact topbar metrics
+  // Provider-aware badge using backend metadata
   const pBadge = $("provider-badge");
-  const prov = state.data.provider;
-  if (pBadge && prov) {
-    pBadge.textContent = prov.label || prov.name || "Data";
-    pBadge.className = `badge-provider ${prov.delayed ? "delayed" : "live"}`;
+  const provInfo = getProviderDisplay(state.data.provider);
+  if (pBadge) {
+    pBadge.textContent = provInfo.text;
+    pBadge.title = provInfo.title;
+    pBadge.className = `badge-provider ${provInfo.cls}`;
   }
   $("m-equity").textContent = fmtINR(s.total_equity);
   $("m-cash").textContent = fmtINR(s.cash);
@@ -748,7 +749,15 @@ function renderActiveHeader() {
   $("s-close").textContent = q.prev_close.toFixed(2);
   $("s-lc").textContent = q.lower_circuit ? Number(q.lower_circuit).toFixed(2) : "—";
   $("s-uc").textContent = q.upper_circuit ? Number(q.upper_circuit).toFixed(2) : "—";
-  $("s-time").textContent = q.last_trade_time ? `Last trade: ${q.last_trade_time}` : "";
+  const qFresh = getQuoteFreshness(q);
+  const timeParts = [];
+  if (q.last_trade_time) timeParts.push(`Last trade: ${q.last_trade_time}`);
+  else if (qFresh.timestamp) timeParts.push(`As of: ${qFresh.timestamp}`);
+  if (qFresh.status === "stale") timeParts.push(qFresh.label);
+  else if (qFresh.status === "unavailable") timeParts.push("Quote unavailable");
+  const timeEl = $("s-time");
+  timeEl.textContent = timeParts.join(" · ");
+  timeEl.className = qFresh.status === "stale" ? "quote-stale" : qFresh.status === "unavailable" ? "quote-unavail" : "muted";
 
   if ($("order-type").value === "MARKET") {
     $("order-price").value = q.ltp.toFixed(2);
@@ -1318,12 +1327,12 @@ function renderKiteBanner(kiteStatus) {
   const copyBtn = $("kb-copy");
   if (kiteStatus.auth_expired) {
     const cmd = kiteStatus.reauth_cmd || "kite auth login";
-    titleEl.textContent = "Kite session expired";
-    msgEl.innerHTML = `Live quotes are paused. Run <code>${escapeHtml(cmd)}</code> in your terminal, then retry.`;
+    titleEl.textContent = "Provider session expired";
+    msgEl.innerHTML = `Market quotes are paused. Run <code>${escapeHtml(cmd)}</code> in your terminal, then retry.`;
     copyBtn.classList.remove("hidden");
   } else {
-    titleEl.textContent = "Kite data unavailable";
-    msgEl.textContent = kiteStatus.message || "Could not fetch live market quotes from kite CLI.";
+    titleEl.textContent = "Market data unavailable";
+    msgEl.textContent = kiteStatus.message || "Could not fetch quotes from the configured market-data provider.";
     copyBtn.classList.add("hidden");
   }
   banner.classList.remove("hidden");

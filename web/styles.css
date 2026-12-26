@@ -2819,6 +2819,18 @@ body.cdw-resizing {
   color: var(--muted, #94a3b8);
   white-space: nowrap;
 }
+.quote-stale { color: var(--warn); font-weight: 600; }
+.quote-unavail { color: var(--down); font-weight: 600; }
+.badge-provider.stale {
+  background: rgba(217, 119, 6, 0.16);
+  color: var(--warn);
+  border: 1px solid rgba(217, 119, 6, 0.4);
+}
+.badge-provider.unavailable {
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--down);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
 .badge-provider.delayed {
   border-color: rgba(245, 158, 11, 0.4);
   color: #f59e0b;

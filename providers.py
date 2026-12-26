@@ -128,7 +128,14 @@ class MarketDataProvider:
         return estimate_zerodha_cnc_charges(symbol, side, qty, price)
 
     def info(self) -> dict[str, Any]:
-        return {"name": self.name, "label": self.label, "delayed": self.delayed}
+        freshness = "synthetic" if self.name == "demo" else ("delayed" if self.delayed else "live")
+        return {
+            "name": self.name,
+            "label": self.label,
+            "delayed": self.delayed,
+            "freshness": freshness,
+            "available": True,
+        }
 
 
 class DemoProvider(MarketDataProvider):

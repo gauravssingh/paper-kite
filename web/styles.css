@@ -1660,10 +1660,23 @@ body[data-page="settings"] .settings-page { display: flex !important; }
     border-bottom: 1px solid var(--border);
     gap: 8px;
   }
-  .brand { gap: 7px; min-width: 0; }
+  .brand { gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
   .brand-mark { width: 20px; height: 20px; flex-shrink: 0; }
-  .brand-name { font-size: 14px; }
+  .brand-name { font-size: 14px; white-space: nowrap; }
   .badge-paper { padding: 2px 6px; font-size: 9px; letter-spacing: 0.05em; }
+  .badge-provider {
+    max-width: 108px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 1;
+    font-size: 9.5px;
+    padding: 2px 6px;
+  }
+  .market-pill { flex-shrink: 0; font-size: 9.5px; padding: 2px 6px; }
+  @media (max-width: 480px) {
+    .badge-paper { display: none; }
+  }
   .badge-full { display: none; }
   .badge-short { display: inline; }
   .top-metrics { display: none; }

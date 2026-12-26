@@ -620,14 +620,18 @@ function renderTopMetrics() {
     pBadge.title = provInfo.title;
     pBadge.className = `badge-provider ${provInfo.cls}`;
   }
-  $("m-equity").textContent = fmtINR(s.total_equity);
-  $("m-cash").textContent = fmtINR(s.cash);
+  if ($("m-equity")) $("m-equity").textContent = fmtINR(s.total_equity);
+  if ($("m-cash")) $("m-cash").textContent = fmtINR(s.cash);
   const u = $("m-unrealized");
-  u.textContent = fmtINR(s.unrealized_pnl, true);
-  u.className = `value mono ${clsSign(s.unrealized_pnl)}`;
+  if (u) {
+    u.textContent = fmtINR(s.unrealized_pnl, true);
+    u.className = `value mono ${clsSign(s.unrealized_pnl)}`;
+  }
   const r = $("m-realized");
-  r.textContent = fmtINR(s.realized_pnl, true);
-  r.className = `value mono ${clsSign(s.realized_pnl)}`;
+  if (r) {
+    r.textContent = fmtINR(s.realized_pnl, true);
+    r.className = `value mono ${clsSign(s.realized_pnl)}`;
+  }
 
   // Center performance hero strip
   $("p-equity").textContent = fmtINR(s.total_equity);
@@ -683,7 +687,7 @@ function renderTopMetrics() {
         const pct = eq > 0 ? (row.value / eq) * 100 : 0;
         return `
           <div class="bd-row">
-            <span class="mono"><b>${row.label}</b></span>
+            <span class="mono"><b>${escapeHtml(row.label)}</b></span>
             <div class="bd-bar"><div class="bd-fill ${row.cash ? "cash" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
             <span class="bd-val mono">${pct.toFixed(1)}% · ${fmtINR(row.value)}</span>
           </div>`;
@@ -2793,10 +2797,10 @@ function renderSettings(d) {
     .map((c) => `
       <div class="s-client-row">
         <div>
-          <div style="font-weight:600;font-size:12.5px;">${c.name}</div>
-          <div class="s-sub code-mono" style="font-size:10.5px;word-break:break-all;">${c.path}</div>
+          <div style="font-weight:600;font-size:12.5px;">${escapeHtml(c.name)}</div>
+          <div class="s-sub code-mono" style="font-size:10.5px;word-break:break-all;">${escapeHtml(c.path)}</div>
         </div>
-        <span class="s-pill ${c.registered ? "ok" : "off"}">${c.registered ? `Registered (${c.transport})` : "Not added"}</span>
+        <span class="s-pill ${c.registered ? "ok" : "off"}">${c.registered ? `Registered (${escapeHtml(c.transport)})` : "Not added"}</span>
       </div>`)
     .join("");
 
@@ -3364,16 +3368,16 @@ async function runWizDoctor() {
       const row = document.createElement("div");
       row.className = "wiz-hc-item";
       row.innerHTML = `
-        <span class="wiz-hc-badge ${cls}">${c.status}</span>
+        <span class="wiz-hc-badge ${cls}">${escapeHtml(c.status)}</span>
         <div>
-          <div><strong>${c.name}</strong> — ${c.detail}</div>
-          ${c.fix ? `<div class="wiz-hc-fix">→ ${c.fix}</div>` : ""}
+          <div><strong>${escapeHtml(c.name)}</strong> — ${escapeHtml(c.detail)}</div>
+          ${c.fix ? `<div class="wiz-hc-fix">→ ${escapeHtml(c.fix)}</div>` : ""}
         </div>`;
       list.appendChild(row);
     });
     wizState.doctorLoaded = true;
   } catch (err) {
-    list.innerHTML = `<div class="wiz-hc-item"><span class="wiz-hc-badge fail">FAIL</span><div>Could not run diagnostics: ${err.message}</div></div>`;
+    list.innerHTML = `<div class="wiz-hc-item"><span class="wiz-hc-badge fail">FAIL</span><div>Could not run diagnostics: ${escapeHtml(err.message)}</div></div>`;
   }
 }
 

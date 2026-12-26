@@ -899,6 +899,17 @@ code, pre, .code-mono {
 .btn-submit.buy { background: var(--up); }
 .btn-submit.sell { background: var(--down); }
 .btn-submit:disabled { opacity: 0.6; cursor: not-allowed; }
+.field-error {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--down);
+  font-weight: 500;
+}
+input[aria-invalid="true"] {
+  border-color: var(--down) !important;
+  box-shadow: 0 0 0 1px var(--down);
+}
 
 .toast {
   padding: 8px 10px;

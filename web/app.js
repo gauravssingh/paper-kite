@@ -59,16 +59,35 @@ function setMobileView(view) {
   }
 }
 
-function fmtINR(v, signed = false) {
-  const n = Number(v || 0);
-  const abs = Math.abs(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  if (n < 0) return `-₹${abs}`;
-  if (signed && n > 0) return `+₹${abs}`;
-  return `₹${abs}`;
-}
+const {
+  escapeHtml,
+  fmtINR,
+  clsSign,
+  pnlSignPrefix,
+  validateOrderQty,
+  getProviderDisplay,
+  getQuoteFreshness,
+} = window.PaperKiteUtils;
 
-function clsSign(v) {
-  return Number(v) > 0 ? "pos" : Number(v) < 0 ? "neg" : "";
+function applyQtyValidation(inputEl, errorEl, submitBtn) {
+  if (!inputEl) return { valid: false, qty: null, error: "Quantity field missing." };
+  const result = validateOrderQty(inputEl.value);
+  if (result.valid) {
+    inputEl.removeAttribute("aria-invalid");
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    if (submitBtn) submitBtn.disabled = false;
+  } else {
+    inputEl.setAttribute("aria-invalid", "true");
+    if (errorEl) {
+      errorEl.textContent = result.error;
+      errorEl.classList.remove("hidden");
+    }
+    if (submitBtn) submitBtn.disabled = true;
+  }
+  return result;
 }
 
 function getActiveQuote() {
@@ -990,10 +1009,11 @@ async function fetchPortfolioDebrief() {
 }
 
 async function fetchEstimate() {
-  const qty = parseInt($("order-qty").value || "0", 10);
-  const price = parseFloat($("order-price").value || "0");
+  const qtyRes = applyQtyValidation($("order-qty"), $("order-qty-error"), $("btn-submit"));
+  const qty = qtyRes.valid ? qtyRes.qty : 0;
+  const price = Number($("order-price").value || "0");
   const rEl = $("est-realized");
-  if (!qty || qty <= 0 || !price || price <= 0) {
+  if (!qtyRes.valid || !Number.isFinite(price) || price <= 0) {
     $("est-gross").textContent = "₹0.00";
     $("est-charges").textContent = "₹0.00";
     $("est-total").textContent = "₹0.00";
@@ -1136,7 +1156,10 @@ $("order-type").addEventListener("change", (e) => {
   updateTicketStatic();
   scheduleEstimate();
 });
-$("order-qty").addEventListener("input", scheduleEstimate);
+$("order-qty").addEventListener("input", () => {
+  applyQtyValidation($("order-qty"), $("order-qty-error"), $("btn-submit"));
+  scheduleEstimate();
+});
 $("order-price").addEventListener("input", scheduleEstimate);
 const orderDateInput = $("order-date");
 if (orderDateInput) {
@@ -1402,7 +1425,9 @@ function normalizePaperAction(obj) {
   const symbol = rawSym.includes(":") ? rawSym : `NSE:${rawSym}`;
   const rawType = String(obj.order_type || "LIMIT").toUpperCase();
   const order_type = ["MARKET", "LIMIT", "SL", "LIMIT_SIM"].includes(rawType) ? rawType : "LIMIT";
-  const qty = Math.max(1, parseInt(obj.qty, 10) || 1);
+  const qtyRes = validateOrderQty(obj.qty);
+  if (!qtyRes.valid) return null;
+  const qty = qtyRes.qty;
   const priceNum = obj.price != null && obj.price !== "" ? Number(obj.price) : null;
   const price = priceNum && Number.isFinite(priceNum) && priceNum > 0 ? Number(priceNum.toFixed(2)) : null;
   return {
@@ -1466,16 +1491,22 @@ let pendingConfirmedAction = null;
 
 async function refreshActionModalEstimate() {
   if (!pendingConfirmedAction) return;
-  const qty = Math.max(1, parseInt($("acm-qty")?.value || "1", 10) || 1);
-  let price = parseFloat($("acm-price")?.value || "0") || 0;
+  const qtyRes = applyQtyValidation($("acm-qty"), $("acm-qty-error"), $("acm-confirm"));
+  let price = Number($("acm-price")?.value || "0") || 0;
   if (price <= 0) {
     const q = (state.data?.watchlist || []).find((w) => w.symbol === pendingConfirmedAction.symbol);
     price = q?.ltp || 0;
   }
+  if ($("acm-total-label")) $("acm-total-label").textContent = pendingConfirmedAction.side === "BUY" ? "Total Debit" : "Net Proceeds";
+  if (!qtyRes.valid || !Number.isFinite(price) || price <= 0) {
+    if ($("acm-gross")) $("acm-gross").textContent = "₹0.00";
+    if ($("acm-charges")) $("acm-charges").textContent = "₹0.00";
+    if ($("acm-total")) $("acm-total").textContent = "₹0.00";
+    return;
+  }
+  const qty = qtyRes.qty;
   const gross = qty * price;
   if ($("acm-gross")) $("acm-gross").textContent = fmtINR(gross);
-  if ($("acm-total-label")) $("acm-total-label").textContent = pendingConfirmedAction.side === "BUY" ? "Total Debit" : "Net Proceeds";
-  if (qty <= 0 || price <= 0) return;
   try {
     const res = await fetch("/api/charges", {
       method: "POST",
@@ -1558,8 +1589,9 @@ $("acm-confirm")?.addEventListener("click", async () => {
   const toast = $("acm-toast");
   btn.disabled = true;
   try {
-    const qty = parseInt($("acm-qty")?.value || "0", 10);
-    if (!qty || qty <= 0) throw new Error("Quantity must be a positive integer.");
+    const qtyRes = applyQtyValidation($("acm-qty"), $("acm-qty-error"), btn);
+    if (!qtyRes.valid) throw new Error(qtyRes.error);
+    const qty = qtyRes.qty;
     const payload = {
       symbol: pendingConfirmedAction.symbol,
       side: pendingConfirmedAction.side,
@@ -1991,9 +2023,15 @@ if (histClearBtn) {
 
 $("btn-submit").addEventListener("click", async () => {
   const btn = $("btn-submit");
+  const qtyRes = applyQtyValidation($("order-qty"), $("order-qty-error"), btn);
+  if (!qtyRes.valid) {
+    showToast(qtyRes.error, false);
+    $("order-qty")?.focus();
+    return;
+  }
   btn.disabled = true;
   try {
-    const qty = parseInt($("order-qty").value || "0", 10);
+    const qty = qtyRes.qty;
     const otype = $("order-type").value;
     const tradeDate = ($("order-date")?.value || "").trim();
     const payload = {
@@ -2032,18 +2070,10 @@ $("btn-submit").addEventListener("click", async () => {
   } catch (err) {
     showToast(err.message, false);
   } finally {
-    btn.disabled = false;
+    const stillValid = validateOrderQty($("order-qty")?.value).valid;
+    btn.disabled = !stillValid;
   }
 });
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 function showWlMsg(msg, ok = true) {
   const el = $("wl-msg");

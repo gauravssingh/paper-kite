@@ -7,6 +7,9 @@
   --text: #e6ebf5;
   --muted: #8a97b1;
   --accent: #3b82f6;
+  --accent-solid: #2563eb;
+  --accent-text: #60a5fa;
+  --down-text: #f87171;
   --up: #10b981;
   --down: #ef4444;
   --warn-bg: rgba(245, 158, 11, 0.14);
@@ -31,6 +34,9 @@
   --text: #0f172a;
   --muted: #475569;
   --accent: #1d4ed8;
+  --accent-solid: #1d4ed8;
+  --accent-text: #1d4ed8;
+  --down-text: #b91c1c;
   --up: #047857;
   --down: #b91c1c;
   --warn-bg: rgba(217, 119, 6, 0.12);
@@ -274,7 +280,7 @@ code, pre, .code-mono {
 .ind-chip:hover { color: var(--text); border-color: var(--accent); }
 .ind-chip.active {
   background: rgba(59, 130, 246, 0.16);
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: rgba(59, 130, 246, 0.45);
 }
 .rsi-wrap {
@@ -773,7 +779,7 @@ code, pre, .code-mono {
   font-size: 11.5px;
 }
 .pnl-pill.pos { background: rgba(16, 185, 129, 0.14); color: var(--up); }
-.pnl-pill.neg { background: rgba(239, 68, 68, 0.14); color: var(--down); }
+.pnl-pill.neg { background: rgba(239, 68, 68, 0.14); color: var(--down-text); }
 
 .breakdown-box {
   background: var(--panel-2);
@@ -821,7 +827,7 @@ code, pre, .code-mono {
   font-weight: 600;
   cursor: pointer;
 }
-.tf-group button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.tf-group button.active { background: var(--accent-solid); color: #fff; border-color: var(--accent-solid); }
 
 .ohlc-strip {
   display: flex;
@@ -1202,7 +1208,7 @@ input[aria-invalid="true"] {
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #fff;
   font-size: 10.5px;
   font-weight: 700;
@@ -1903,7 +1909,7 @@ body[data-page="settings"] .settings-page { display: flex !important; }
   }
   .mnav-ico { font-size: 17px; line-height: 1; }
   .mnav-btn.active {
-    color: var(--accent);
+    color: var(--accent-text);
     background: rgba(59, 130, 246, 0.1);
   }
 }
@@ -2874,7 +2880,7 @@ body.cdw-resizing {
 }
 .badge-provider.delayed {
   border-color: rgba(245, 158, 11, 0.4);
-  color: #f59e0b;
+  color: var(--warn-text);
 }
 .badge-provider.live {
   border-color: rgba(16, 185, 129, 0.4);

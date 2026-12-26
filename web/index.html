@@ -4,12 +4,33 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#111621" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="paper-kite" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
   <title>paper-kite — Virtual Trading Terminal</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" />
-  <link rel="stylesheet" href="/styles.css?v=2" />
-  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("paper-kite-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute("content", t === "light" ? "#ffffff" : "#111621");
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css?v=17" />
+  <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -20,6 +41,9 @@
       </svg>
       <span class="brand-name">paper-kite</span>
       <span class="badge-paper"><span class="badge-full">SIMULATION · READ-ONLY DATA</span><span class="badge-short">PAPER</span></span>
+      <span class="market-pill closed" id="market-pill" title="NSE/BSE IST market hours">
+        <i class="mp-dot"></i><span id="market-pill-text">CLOSED</span>
+      </span>
     </div>
 
     <div class="top-metrics" id="top-metrics">
@@ -65,6 +89,10 @@
             <div class="pm-row"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
             <div class="pm-row"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
           </div>
+          <div class="pm-links">
+            <button type="button" class="pm-item" id="pm-coach-chat" role="menuitem"><span>Ask Coach</span><span class="pm-state">Chat</span></button>
+            <button type="button" class="pm-item" id="pm-settings" role="menuitem"><span>⚙ Settings &amp; MCP</span><span class="pm-state">Open</span></button>
+          </div>
           <div class="pm-prefs">
             <button type="button" class="pm-item" id="pm-hints"><span>💡 Hints</span><span class="pm-state" id="pm-hints-state">On</span></button>
             <button type="button" class="pm-item" id="pm-guide"><span>? Beginner Guide</span><span class="pm-state">Open</span></button>
@@ -78,6 +106,21 @@
     </div>
   </header>
 
+  <div class="kite-banner hidden" id="kite-auth-banner" role="alert">
+    <div class="kb-content">
+      <span class="kb-icon" aria-hidden="true">⚠</span>
+      <div class="kb-text">
+        <strong id="kb-title">Kite session expired</strong>
+        <span id="kb-msg">Live quotes are paused. Run <code>kite auth login</code> in your terminal, then retry.</span>
+      </div>
+    </div>
+    <div class="kb-actions">
+      <button type="button" class="kb-btn" id="kb-copy" title="Copy kite auth login command">Copy cmd</button>
+      <button type="button" class="kb-btn primary" id="kb-retry">Retry</button>
+      <button type="button" class="kb-close" id="kb-dismiss" aria-label="Dismiss alert">×</button>
+    </div>
+  </div>
+
   <main class="workspace">
     <!-- LEFT: Watchlist -->
     <aside class="panel watchlist-panel">
@@ -85,10 +128,14 @@
         <span>Watchlist</span>
         <span class="muted" id="wl-count">0</span>
       </div>
-      <form class="add-symbol-form" id="add-symbol-form">
-        <input type="text" id="symbol-input" placeholder="Add symbol (e.g. SBIN, BSE:TCS)" autocomplete="off" />
-        <button type="submit" class="btn-sm">+</button>
-      </form>
+      <div class="wl-search-wrap" id="wl-search-wrap">
+        <form class="add-symbol-form" id="add-symbol-form">
+          <input type="text" id="symbol-input" placeholder="Search or add (e.g. SILVER, SBIN)" autocomplete="off" />
+          <button type="submit" class="btn-sm" title="Add symbol">+</button>
+        </form>
+        <div class="wl-search-results hidden" id="wl-search-results" role="listbox" aria-label="Matching instruments"></div>
+        <div class="wl-msg hidden" id="wl-msg" role="status"></div>
+      </div>
       <div class="watchlist-list" id="watchlist-list"></div>
       <div class="hint hint-dock">Click a symbol to inspect its chart. ETFs (e.g. <b>NIFTYBEES</b>) diversify across many stocks with lower fees.</div>
     </aside>
@@ -159,7 +206,30 @@
           <span>UC <b id="s-uc">—</b></span>
           <span class="muted" id="s-time"></span>
         </div>
+        <div class="ind-bar" id="ind-bar" aria-label="Technical indicators">
+          <span class="ind-label">Indicators</span>
+          <button type="button" class="ind-chip" data-ind="sma20">SMA 20</button>
+          <button type="button" class="ind-chip" data-ind="sma50">SMA 50</button>
+          <button type="button" class="ind-chip" data-ind="ema20">EMA 20</button>
+          <button type="button" class="ind-chip" data-ind="rsi">RSI 14</button>
+          <button type="button" class="ind-chip active" data-ind="markers" title="Show your BUY/SELL fills on chart">Fills</button>
+          <button type="button" class="ind-chip ind-chip-coach" id="btn-explain-chart" title="Explain this chart in plain English">Explain</button>
+        </div>
+        <div id="chart-explain-card" class="coach-explain-card hidden" aria-live="polite">
+          <div class="coach-card-head">
+            <div class="coach-card-title">
+              <span class="coach-badge">Coach</span>
+              <span id="ce-trend" class="coach-trend">—</span>
+            </div>
+            <button type="button" class="btn-mini" id="btn-explain-close" aria-label="Hide explanation">Hide</button>
+          </div>
+          <p class="coach-takeaway" id="ce-takeaway">Analyzing candles…</p>
+          <div class="coach-list" id="ce-bullets"></div>
+        </div>
         <div id="chart-container" class="chart-container"></div>
+        <div id="rsi-wrap" class="rsi-wrap hidden">
+          <div class="rsi-label mono">RSI (14) <b id="rsi-val">—</b> <span class="muted" style="font-weight:500;">· shown in synced lower pane</span></div>
+        </div>
         <div class="chart-quick-actions">
           <button type="button" class="btn-submit buy" id="quick-buy">Paper BUY</button>
           <button type="button" class="btn-submit sell" id="quick-sell">Paper SELL</button>
@@ -170,12 +240,16 @@
       <div class="panel bottom-panel">
         <div class="tabs">
           <button class="tab active" data-tab="holdings">Holdings (<span id="h-count">0</span>)</button>
+          <button class="tab" data-tab="pending">Pending (<span id="p-count">0</span>)</button>
           <button class="tab" data-tab="history">Trade History (<span id="t-count">0</span>)</button>
           <button class="tab" data-tab="account">Account</button>
         </div>
 
         <div class="tab-body" id="tab-holdings">
-          <div class="hint hint-inline"><b>Weight</b> shows how concentrated each position is. Unrealized P&amp;L is "paper" profit/loss until you sell.</div>
+          <div class="tab-toolbar">
+            <div class="hint hint-inline" style="margin:0;flex:1;"><b>Weight</b> shows how concentrated each position is. Unrealized P&amp;L is "paper" profit/loss until you sell.</div>
+            <a class="btn-mini btn-export" href="/api/export/holdings.csv" download="paper-kite-holdings.csv">↓ CSV</a>
+          </div>
           <div class="table-scroll">
           <table class="data-table data-table-holdings">
             <thead>
@@ -196,8 +270,39 @@
           </div>
         </div>
 
+        <div class="tab-body hidden" id="tab-pending">
+          <div class="hint hint-inline">Open <b>LIMIT</b> and <b>Stop-Loss (SL)</b> orders auto-fill when live Kite LTP crosses your target price.</div>
+          <div class="table-scroll">
+          <table class="data-table data-table-pending">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Type</th>
+                <th>Side</th>
+                <th>Symbol</th>
+                <th class="num">Qty</th>
+                <th class="num">Target ₹</th>
+                <th class="num">LTP ₹</th>
+                <th>Tag</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="pending-tbody"></tbody>
+          </table>
+          </div>
+        </div>
+
         <div class="tab-body hidden" id="tab-history">
-          <div class="hint hint-inline">Your trade journal — compare <b>Charges</b> and <b>Notes</b> across buys and sells to learn what worked.</div>
+          <div class="tab-toolbar">
+            <div class="tag-filter-wrap">
+              <label for="history-tag-filter" class="muted" style="font-size:11px;font-weight:600;">Tag:</label>
+              <select id="history-tag-filter" class="tag-filter-select">
+                <option value="">All tags</option>
+              </select>
+            </div>
+            <a class="btn-mini btn-export" href="/api/export/trades.csv" download="paper-kite-trades.csv">↓ CSV</a>
+          </div>
+          <div class="hint hint-inline">Your trade journal — compare <b>Charges</b>, <b>Tags</b>, and <b>Notes</b> across buys and sells to learn what worked.</div>
           <div class="table-scroll">
           <table class="data-table data-table-history">
             <thead>
@@ -210,6 +315,7 @@
                 <th class="num">Price</th>
                 <th class="num">Charges</th>
                 <th class="num">Realized</th>
+                <th>Tag</th>
                 <th>Note</th>
               </tr>
             </thead>
@@ -246,6 +352,69 @@
               <div class="stat-val mono" id="a-winrate">—</div>
             </div>
           </div>
+          <div class="breakdown-box coach-debrief-box" id="coach-debrief-box">
+            <div class="coach-card-head" style="margin-bottom:6px;">
+              <div class="coach-card-title">
+                <span class="coach-badge">Coach Debrief</span>
+                <span class="breakdown-title" style="margin:0;" id="cd-headline">Portfolio check</span>
+              </div>
+              <span class="coach-grade mono" id="cd-grade">—</span>
+            </div>
+            <div class="coach-debrief-cols">
+              <div>
+                <div class="s-label">What's working</div>
+                <div class="coach-list" id="cd-highlights"></div>
+              </div>
+              <div>
+                <div class="s-label">What to watch</div>
+                <div class="coach-list" id="cd-watchouts"></div>
+              </div>
+            </div>
+          </div>
+          <div class="breakdown-box" id="benchmark-box">
+            <div class="breakdown-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Portfolio vs Benchmark (<span id="bm-sym">NSE:NIFTYBEES</span>)</span>
+              <span class="pnl-pill" id="bm-alpha-pill">—</span>
+            </div>
+            <div class="bm-grid">
+              <div class="bm-stat">
+                <span class="s-label">Your Return</span>
+                <span class="bm-val mono" id="bm-port-pct">—</span>
+              </div>
+              <div class="bm-stat">
+                <span class="s-label">NIFTYBEES Return</span>
+                <span class="bm-val mono" id="bm-bench-pct">—</span>
+              </div>
+              <div class="bm-stat">
+                <span class="s-label">Window</span>
+                <span class="bm-sub mono" id="bm-window">—</span>
+              </div>
+            </div>
+            <div class="equity-chart-wrap">
+              <div class="s-label" style="margin-bottom:4px;">Equity Curve (vs Starting Capital)</div>
+              <div id="equity-chart-container" class="equity-chart-container"></div>
+            </div>
+          </div>
+          <div class="breakdown-box" id="sym-breakdown-box">
+            <div class="breakdown-title">Per-Symbol P&amp;L &amp; Fee Breakdown</div>
+            <div class="table-scroll">
+              <table class="data-table data-table-sym">
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th class="num">Trades</th>
+                    <th class="num">Charges</th>
+                    <th class="num">STT</th>
+                    <th class="num">Fee Drag</th>
+                    <th class="num">Realized</th>
+                    <th class="num">Unrealized</th>
+                    <th class="num">Net P&amp;L</th>
+                  </tr>
+                </thead>
+                <tbody id="sym-breakdown-tbody"></tbody>
+              </table>
+            </div>
+          </div>
           <div class="breakdown-box" id="breakdown-box">
             <div class="breakdown-title">Portfolio Allocation Breakdown</div>
             <div id="breakdown-list" class="breakdown-list"></div>
@@ -275,7 +444,9 @@
           <label for="order-type">Order Type</label>
           <select id="order-type">
             <option value="MARKET">Market (Live Kite LTP)</option>
-            <option value="LIMIT">Custom Test Price</option>
+            <option value="LIMIT_SIM">Custom Test Price (Instant)</option>
+            <option value="LIMIT">Limit (Pending Auto-Fill)</option>
+            <option value="SL">Stop-Loss (Pending Auto-Fill)</option>
           </select>
         </div>
 
@@ -285,23 +456,60 @@
             <input type="number" id="order-qty" value="1" min="1" step="1" />
           </div>
           <div class="field">
-            <label for="order-price">Price (₹)</label>
+            <label for="order-price" id="order-price-label">Price (₹)</label>
             <input type="number" id="order-price" step="0.05" disabled />
           </div>
         </div>
 
-        <div class="field">
-          <label for="order-note">Journal Note (optional)</label>
-          <input type="text" id="order-note" placeholder="Why this trade?" />
+        <div class="qty-chips" id="qty-chips" aria-label="Quick quantity sizing">
+          <button type="button" class="qty-chip" data-qty-mode="abs" data-qty-val="1">1</button>
+          <button type="button" class="qty-chip" data-qty-mode="abs" data-qty-val="5">5</button>
+          <button type="button" class="qty-chip" data-qty-mode="abs" data-qty-val="10">10</button>
+          <button type="button" class="qty-chip" data-qty-mode="pct" data-qty-val="25">25%</button>
+          <button type="button" class="qty-chip" data-qty-mode="pct" data-qty-val="100">Max</button>
         </div>
-        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage on Zerodha). Switch to <i>Custom Test Price</i> to practice limit orders.</div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="order-tag">Tag (optional)</label>
+            <input type="text" id="order-tag" list="tag-suggestions" placeholder="swing, etf-core" />
+            <datalist id="tag-suggestions">
+              <option value="etf-core"></option>
+              <option value="swing"></option>
+              <option value="breakout"></option>
+              <option value="long-term"></option>
+              <option value="hedging"></option>
+            </datalist>
+          </div>
+          <div class="field">
+            <label for="order-note">Journal Note</label>
+            <input type="text" id="order-note" placeholder="Why this trade?" />
+          </div>
+        </div>
+        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage on Zerodha). Use <i>Limit / Stop-Loss</i> to queue pending orders that auto-fill on live LTP.</div>
 
         <div class="estimate-box mono">
           <div class="est-row"><span>Order Value</span><span id="est-gross">₹0.00</span></div>
           <div class="est-row"><span>Est. Charges (STT/GST/Stamp)</span><span id="est-charges">₹0.00</span></div>
           <div class="est-row total"><span id="est-total-label">Total Debit</span><span id="est-total">₹0.00</span></div>
+          <div class="est-row hidden" id="est-realized-row"><span>Est. Net Realized P&amp;L</span><span id="est-realized">—</span></div>
           <div class="est-row sub"><span>Available Cash</span><span id="est-cash">₹0.00</span></div>
           <div class="est-row sub"><span>Owned Qty</span><span id="est-owned">0</span></div>
+        </div>
+
+        <div class="coach-ticket-box hidden" id="coach-check-box" aria-live="polite">
+          <div class="coach-card-head">
+            <div class="coach-card-title">
+              <span class="coach-badge">Coach</span>
+              <span class="coach-score mono" id="cc-score">—</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button type="button" class="coach-link-btn" id="cc-ask-btn" title="Open Coach chat">Ask</button>
+              <button type="button" class="coach-link-btn" id="cc-tune-btn" title="Open Coach settings">Tune</button>
+            </div>
+          </div>
+          <div class="coach-list" id="cc-list"></div>
+          <div class="coach-socratic hidden" id="cc-socratic"></div>
         </div>
 
         <button class="btn-submit buy" id="btn-submit">Paper BUY NSE:NIFTYBEES</button>
@@ -384,6 +592,409 @@
     </div>
   </div>
 
+  <main class="settings-page hidden" id="settings-page" aria-label="Settings">
+    <div class="sp-header">
+      <div class="sp-title-row">
+        <h1 id="settings-title">Settings</h1>
+        <p class="muted sp-sub">Configuration, MCP server, live monitoring &amp; security</p>
+      </div>
+      <div class="sp-header-actions">
+        <button class="btn-ghost sp-refresh-btn" id="settings-refresh" type="button" title="Refresh settings status">
+          <span aria-hidden="true">↻</span>
+          <span>Refresh</span>
+        </button>
+        <button class="sp-back-link" id="settings-close" type="button">
+          <span aria-hidden="true">←</span>
+          <span>Back</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="sp-layout">
+      <nav class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Settings sections">
+        <button type="button" class="stab active" data-stab="general" role="tab">General</button>
+        <button type="button" class="stab" data-stab="coach" role="tab">Coach</button>
+        <button type="button" class="stab" data-stab="mcp" role="tab">MCP Server</button>
+        <button type="button" class="stab" data-stab="monitoring" role="tab">Monitoring &amp; Logs</button>
+        <button type="button" class="stab" data-stab="auth" role="tab">Auth &amp; Security</button>
+        <button type="button" class="stab" data-stab="system" role="tab">System</button>
+      </nav>
+
+      <div class="settings-body">
+        <div class="toast hidden" id="settings-toast" style="margin-bottom:12px;"></div>
+
+        <!-- TAB: General -->
+        <section class="stab-pane" id="stab-general">
+          <div class="s-grid">
+            <div class="s-card">
+              <div class="s-label">Trading Mode</div>
+              <div class="s-val" id="sg-mode">PAPER_TRADING</div>
+              <div class="s-sub">Virtual funds only · Read-only Kite data</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Starting Capital</div>
+              <div class="s-val mono" id="sg-start">—</div>
+              <div class="s-sub" id="sg-counts">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Web Server</div>
+              <div class="s-val mono" id="sg-bind">—</div>
+              <div class="s-sub" id="sg-kite">Kite CLI: —</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Ledger File</div>
+              <div class="s-val code-mono" style="font-size:11.5px;word-break:break-all;" id="sg-ledger">—</div>
+              <div class="s-sub" id="sg-ledger-size">—</div>
+            </div>
+          </div>
+
+          <div class="s-section">
+            <div class="s-section-title">Preferences</div>
+            <div class="s-pref-row">
+              <div>
+                <div class="s-pref-name">Beginner Hints</div>
+                <div class="s-sub">Show contextual tips and fee-drag reminders throughout the UI.</div>
+              </div>
+              <button type="button" class="btn-ghost" id="sg-toggle-hints">Toggle Hints</button>
+            </div>
+            <div class="s-pref-row">
+              <div>
+                <div class="s-pref-name">Appearance</div>
+                <div class="s-sub">Switch between dark and light terminal themes.</div>
+              </div>
+              <button type="button" class="btn-ghost" id="sg-toggle-theme">Toggle Theme</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: Coach -->
+        <section class="stab-pane hidden" id="stab-coach">
+          <div class="guide-banner" style="margin-bottom:12px;">
+            <div class="guide-banner-title">● Phase 1: Rule-Based Trading Coach (Zero Cost)</div>
+            <div class="guide-banner-sub">
+              Checks position sizing, fee drag, market hours, RSI stretch, and journal discipline using your live Kite data.
+              Tune your guardrails below. Conversational chat powered by <strong>OpenRouter (DeepSeek)</strong> plugs in during Phase 2.
+            </div>
+          </div>
+
+          <form id="coach-config-form">
+            <div class="s-section" style="margin-top:0;padding-top:0;border-top:none;">
+              <div class="s-section-title">Behavior &amp; Tone</div>
+              <div class="s-pref-row">
+                <div>
+                  <div class="s-pref-name">Pre-Trade Coach Nudges</div>
+                  <div class="s-sub">Show risk, fee-drag, and momentum checks inside the Order Ticket.</div>
+                </div>
+                <label class="s-switch">
+                  <input type="checkbox" id="ccfg-enabled" checked />
+                  <span>On</span>
+                </label>
+              </div>
+              <div class="s-pref-row">
+                <div>
+                  <div class="s-pref-name">Socratic Prompts</div>
+                  <div class="s-sub">Ask a quick reflection question before you place a simulated order.</div>
+                </div>
+                <label class="s-switch">
+                  <input type="checkbox" id="ccfg-socratic" checked />
+                  <span>On</span>
+                </label>
+              </div>
+              <div class="s-pref-row">
+                <div>
+                  <div class="s-pref-name">Coaching Tone</div>
+                  <div class="s-sub">Patient Teacher explains <i>why</i> each guardrail matters; Risk Manager keeps it terse.</div>
+                </div>
+                <select id="ccfg-tone" class="tag-filter-select" style="min-width:170px;">
+                  <option value="teacher">Patient Teacher</option>
+                  <option value="risk_manager">Risk Manager</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="s-section">
+              <div class="s-section-title">Guardrail Thresholds</div>
+              <div class="s-grid">
+                <div class="field">
+                  <label for="ccfg-max-pos">Max Single-Position Weight (%)</label>
+                  <input type="number" id="ccfg-max-pos" min="5" max="100" step="1" value="25" />
+                </div>
+                <div class="field">
+                  <label for="ccfg-fee-warn">Fee-Drag Warning (%)</label>
+                  <input type="number" id="ccfg-fee-warn" min="0.05" max="5" step="0.05" value="0.25" />
+                </div>
+                <div class="field">
+                  <label for="ccfg-cash-deploy">Cash Deploy Warning (%)</label>
+                  <input type="number" id="ccfg-cash-deploy" min="10" max="100" step="5" value="50" />
+                </div>
+                <div class="field">
+                  <label for="ccfg-rsi-ob">RSI Overbought Bound</label>
+                  <input type="number" id="ccfg-rsi-ob" min="55" max="90" step="1" value="70" />
+                </div>
+                <div class="field">
+                  <label for="ccfg-rsi-os">RSI Oversold Bound</label>
+                  <input type="number" id="ccfg-rsi-os" min="10" max="45" step="1" value="30" />
+                </div>
+              </div>
+            </div>
+
+            <div class="s-section">
+              <div class="s-section-title">Conversational Co-Pilot (Phase 2)</div>
+              <div class="s-grid">
+                <div class="field">
+                  <label for="ccfg-llm-provider">Provider</label>
+                  <select id="ccfg-llm-provider">
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="openai">OpenAI-compatible</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="local">Local (Ollama / LM Studio)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ccfg-llm-model">Model</label>
+                  <input type="text" id="ccfg-llm-model" list="coach-model-suggestions" value="deepseek/deepseek-chat" placeholder="deepseek/deepseek-chat" />
+                </div>
+              </div>
+              <div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end;">
+                <button type="submit" class="btn-submit buy" style="width:auto;padding:0 18px;min-height:38px;">Save Coach Settings</button>
+              </div>
+            </div>
+          </form>
+
+          <div class="s-section">
+            <div class="s-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>LLM Connection &amp; API Key</span>
+              <span class="s-pill off" id="ccfg-key-status">Not set</span>
+            </div>
+
+            <div class="llm-mode-row" role="group" aria-label="LLM connection mode">
+              <button type="button" class="llm-preset-btn" data-llm-preset="openrouter">OpenRouter (Cloud)</button>
+              <button type="button" class="llm-preset-btn" data-llm-preset="ollama">Ollama (Local :11434)</button>
+              <button type="button" class="llm-preset-btn" data-llm-preset="lmstudio">LM Studio (Local :1234)</button>
+              <button type="button" class="llm-preset-btn" data-llm-preset="llamacpp">llama.cpp / vLLM (:8080)</button>
+            </div>
+
+            <div class="s-grid" style="margin-top:10px;">
+              <div class="field">
+                <label for="ccfg-base-url">Endpoint Base URL (OpenAI spec)</label>
+                <input type="text" id="ccfg-base-url" placeholder="https://openrouter.ai/api/v1 (or http://127.0.0.1:11434/v1)" autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="ccfg-api-key" id="ccfg-api-key-label">API Key (write-only)</label>
+                <input type="password" id="ccfg-api-key" placeholder="sk-or-v1-... (optional for local)" autocomplete="off" />
+              </div>
+            </div>
+            <datalist id="coach-model-suggestions">
+              <option value="deepseek/deepseek-chat"></option>
+              <option value="deepseek/deepseek-r1"></option>
+              <option value="qwen2.5:7b"></option>
+              <option value="llama3.2:3b"></option>
+            </datalist>
+            <div class="s-sub" style="margin-top:6px;">
+              Stored in <code class="code-mono" id="ccfg-env-path">~/.config/paper-kite/coach.env</code> (mode 0600).
+              Both <code>/v1</code> and <code>/v1/chat/completions</code> URLs work automatically. Keys are never returned to the browser.
+            </div>
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <button type="button" class="btn-ghost" id="ccfg-save-key">Save Connection</button>
+              <button type="button" class="btn-ghost" id="ccfg-discover-local">Detect Local Models</button>
+              <button type="button" class="btn-ghost" id="ccfg-probe-llm">Test Connection</button>
+              <button type="button" class="btn-ghost" id="ccfg-clear-key" style="color:var(--down);">Clear Key</button>
+              <span class="s-sub mono" id="ccfg-probe-result"></span>
+            </div>
+            <div class="llm-discover-box hidden" id="ccfg-discover-box"></div>
+          </div>
+        </section>
+
+        <!-- TAB: MCP Server -->
+        <section class="stab-pane hidden" id="stab-mcp">
+          <div class="s-status-banner" id="mcp-status-banner">
+            <div class="s-status-left">
+              <span class="status-dot" id="mcp-status-dot"></span>
+              <div>
+                <div class="s-status-title" id="mcp-status-title">Checking MCP server...</div>
+                <div class="s-sub" id="mcp-status-sub">—</div>
+              </div>
+            </div>
+            <div class="s-status-actions">
+              <button type="button" class="btn-ghost" id="mcp-btn-probe">Test Endpoints</button>
+              <button type="button" class="btn-ghost" id="mcp-btn-restart">↻ Restart MCP</button>
+            </div>
+          </div>
+
+          <div class="s-grid" style="margin-top:12px;">
+            <div class="s-card">
+              <div class="s-label">Capabilities</div>
+              <div class="s-val mono" id="mcp-caps">—</div>
+              <div class="s-sub">Read-only Kite CLI · dry_run enabled</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Local Probe</div>
+              <div class="s-val mono" id="mcp-local-health">—</div>
+              <div class="s-sub" id="mcp-local-url">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Public Probe</div>
+              <div class="s-val mono" id="mcp-public-health">Click Test</div>
+              <div class="s-sub" id="mcp-public-host">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">LaunchAgent</div>
+              <div class="s-val mono" id="mcp-launchd">—</div>
+              <div class="s-sub">com.gauravsingh.paper-kite-mcp</div>
+            </div>
+          </div>
+
+          <div class="s-section">
+            <div class="s-section-title">Endpoints &amp; LLM Client Config</div>
+            <div class="s-endpoint">
+              <span class="s-label">Bearer Endpoint (Claude Code / Cursor / HTTP)</span>
+              <div class="s-ep-row">
+                <code class="code-mono" id="mcp-bearer-ep">—</code>
+                <button type="button" class="btn-mini" id="mcp-copy-bearer">Copy</button>
+              </div>
+            </div>
+            <div class="s-endpoint">
+              <span class="s-label">Secret Path Endpoint (ChatGPT / Web Connectors)</span>
+              <div class="s-ep-row">
+                <code class="code-mono" id="mcp-secret-ep">—</code>
+                <span class="s-pill" id="mcp-secrets-badge">Tokens hidden</span>
+              </div>
+              <div class="s-sub" style="margin-top:3px;">Read actual token values from <code class="code-mono" id="mcp-env-path">~/.config/paper-kite/mcp.env</code> (mode 0600).</div>
+            </div>
+            <div class="s-endpoint">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span class="s-label">Local stdio Config Snippet</span>
+                <button type="button" class="btn-mini" id="mcp-copy-stdio">Copy JSON</button>
+              </div>
+              <pre class="s-code code-mono" id="mcp-stdio-pre">{}</pre>
+            </div>
+          </div>
+
+          <div class="s-section">
+            <div class="s-section-title">HTTP Settings</div>
+            <form class="s-form" id="mcp-config-form">
+              <div class="field">
+                <label for="mcp-public-host-input">Public Hostname</label>
+                <input type="text" id="mcp-public-host-input" placeholder="mcp-paper-kite.gauravs-apps.in" />
+              </div>
+              <div class="field">
+                <label for="mcp-rate-limit-input">Rate Limit (req / min / IP)</label>
+                <input type="number" id="mcp-rate-limit-input" min="1" max="1000" step="1" />
+              </div>
+              <div class="field" style="justify-content:flex-end;">
+                <button type="submit" class="btn-submit buy" style="min-height:38px;">Save &amp; Restart MCP</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="s-section">
+            <div class="s-section-title">Local LLM Clients</div>
+            <div class="s-client-list" id="mcp-clients-list"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Monitoring & Logs -->
+        <section class="stab-pane hidden" id="stab-monitoring">
+          <div class="s-pref-row" style="margin-bottom:10px;padding:8px 12px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+            <div>
+              <div class="s-pref-name">Live Auto-Refresh</div>
+              <div class="s-sub">Refreshes health status and redacted logs every 10s while Settings is open.</div>
+            </div>
+            <label class="s-switch">
+              <input type="checkbox" id="mon-autorefresh" checked />
+              <span>On</span>
+            </label>
+          </div>
+
+          <div class="s-section">
+            <div class="s-section-title">MCP Server Logs <span class="muted" style="font-weight:500;">(secrets redacted)</span></div>
+            <div class="s-log-label">stderr (paper-kite-mcp.err.log)</div>
+            <pre class="s-log code-mono" id="log-mcp-err">No entries</pre>
+            <div class="s-log-label" style="margin-top:8px;">stdout (paper-kite-mcp.log)</div>
+            <pre class="s-log code-mono" id="log-mcp-out">No entries</pre>
+          </div>
+
+          <div class="s-section">
+            <div class="s-section-title">Web Server Logs</div>
+            <div class="s-log-label">stderr (paper-kite.err.log)</div>
+            <pre class="s-log code-mono" id="log-web-err">No entries</pre>
+            <div class="s-log-label" style="margin-top:8px;">stdout (paper-kite.log)</div>
+            <pre class="s-log code-mono" id="log-web-out">No entries</pre>
+          </div>
+        </section>
+
+        <!-- TAB: Auth & Security -->
+        <section class="stab-pane hidden" id="stab-auth">
+          <div class="guide-banner" style="margin-bottom:12px;">
+            <div class="guide-banner-title">● Safety Guarantee: Read-Only Zerodha Kite CLI</div>
+            <div class="guide-banner-sub">
+              Both the web dashboard and MCP server only call <code>market quote</code>, <code>market ltp</code>, <code>historical candles</code>, and <code>margins charges</code>.
+              No real orders, GTTs, or alerts are ever placed. Secrets are never returned by API endpoints.
+            </div>
+          </div>
+
+          <div class="s-grid">
+            <div class="s-card">
+              <div class="s-label">Pocket ID OIDC</div>
+              <div class="s-val" id="sa-enabled">—</div>
+              <div class="s-sub" id="sa-provider">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Issuer</div>
+              <div class="s-val code-mono" style="font-size:11.5px;word-break:break-all;" id="sa-issuer">—</div>
+              <div class="s-sub" id="sa-client">Client ID: —</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Access Policy</div>
+              <div class="s-val" id="sa-group">—</div>
+              <div class="s-sub" id="sa-emails">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Session TTL</div>
+              <div class="s-val mono" id="sa-ttl">—</div>
+              <div class="s-sub" id="sa-env-exists">—</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: System -->
+        <section class="stab-pane hidden" id="stab-system">
+          <div class="s-grid">
+            <div class="s-card">
+              <div class="s-label">Python Runtime</div>
+              <div class="s-val mono" id="sy-python">—</div>
+              <div class="s-sub" id="sy-platform">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Web Server Uptime</div>
+              <div class="s-val mono" id="sy-uptime">—</div>
+              <div class="s-sub" id="sy-web-pid">—</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">MCP Service</div>
+              <div class="s-val mono" id="sy-mcp-pid">—</div>
+              <div class="s-sub">com.gauravsingh.paper-kite-mcp</div>
+            </div>
+            <div class="s-card">
+              <div class="s-label">Safety Mode</div>
+              <div class="s-val">PAPER_TRADING</div>
+              <div class="s-sub">Local JSON ledger</div>
+            </div>
+          </div>
+
+          <div class="s-section" style="margin-top:14px;">
+            <div class="s-section-title" style="color:var(--down);">Danger Zone</div>
+            <div class="reset-box">
+              <label>Reset virtual account to ₹</label>
+              <input type="number" id="s-reset-cash" value="100000" min="1000" step="1000" />
+              <button class="btn-danger" id="s-btn-reset" type="button">Reset Paper Account</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
   <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
     <button type="button" class="mnav-btn active" data-view="overview">
       <span class="mnav-ico" aria-hidden="true">◎</span>
@@ -403,6 +1014,49 @@
     </button>
   </nav>
 
-  <script src="/app.js?v=2"></script>
+  <!-- Co-Pilot Chat Drawer -->
+  <div class="coach-drawer-backdrop hidden" id="coach-drawer-backdrop"></div>
+  <aside class="coach-drawer hidden" id="coach-drawer" aria-label="Coach chat">
+    <div class="cdw-head">
+      <div>
+        <div class="cdw-title">Trading Coach</div>
+        <div class="cdw-sub mono" id="cdw-model-label">openrouter · deepseek/deepseek-chat</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button type="button" class="btn-mini" id="cdw-clear" title="Clear chat">Clear</button>
+        <button type="button" class="btn-mini" id="cdw-close" aria-label="Close chat">Close</button>
+      </div>
+    </div>
+
+    <div class="cdw-prompts" id="cdw-prompts">
+      <button type="button" class="cdw-chip" data-prompt="Review my current paper portfolio: biggest risk, cash balance, and fee drag.">Review portfolio</button>
+      <button type="button" class="cdw-chip" data-prompt="Explain the active chart trend, RSI, volume, and key levels in plain English.">Explain chart</button>
+      <button type="button" class="cdw-chip" data-prompt="Walk me through checking my current order ticket before placing a paper trade.">Check order</button>
+      <button type="button" class="cdw-chip" data-prompt="Why do ETFs like NIFTYBEES have much lower STT than individual NSE stocks?">ETF vs stock fees</button>
+    </div>
+
+    <div class="cdw-messages" id="cdw-messages">
+      <div class="cdw-empty">
+        Ask about your portfolio, the active chart, or a trade idea. Uses your live paper-kite context (read-only).
+      </div>
+    </div>
+
+    <div class="cdw-footer">
+      <div class="cdw-ctx-bar">
+        <label class="cdw-ctx-toggle">
+          <input type="checkbox" id="cdw-include-ctx" checked />
+          <span>Include portfolio &amp; chart context</span>
+        </label>
+        <button type="button" class="coach-link-btn" id="cdw-inspect-ctx">Inspect context</button>
+      </div>
+      <pre class="cdw-ctx-pre code-mono hidden" id="cdw-ctx-pre"></pre>
+      <form class="cdw-form" id="cdw-form">
+        <textarea id="cdw-input" rows="2" placeholder="Ask a question… (Enter to send, Shift+Enter for newline)"></textarea>
+        <button type="submit" class="btn-submit buy cdw-send" id="cdw-send">Send</button>
+      </form>
+    </div>
+  </aside>
+
+  <script src="/app.js?v=17"></script>
 </body>
 </html>

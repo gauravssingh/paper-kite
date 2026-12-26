@@ -7,11 +7,17 @@ It NEVER calls any live order, GTT, alert, or mutual-fund write command.
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import html
+import io
 import json
 import mimetypes
 import os
+import platform
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +25,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
+import requests
+
+import coach
 import oidc
 import paper
 
@@ -26,6 +35,30 @@ ROOT = Path(__file__).parent
 WEB_DIR = ROOT / "web"
 HOST = os.environ.get("PAPER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PAPER_PORT", "8795"))
+SERVER_STARTED_AT = time.time()
+
+MCP_ENV_FILE = Path(os.environ.get("PAPER_KITE_MCP_ENV_FILE", str(Path.home() / ".config" / "paper-kite" / "mcp.env")))
+COACH_ENV_FILE = Path(os.environ.get("PAPER_KITE_COACH_ENV_FILE", str(Path.home() / ".config" / "paper-kite" / "coach.env")))
+MCP_LAUNCHD_LABEL = "com.gauravsingh.paper-kite-mcp"
+WEB_LAUNCHD_LABEL = "com.gauravsingh.paper-kite"
+MCP_LOCAL_URL = "http://127.0.0.1:8796"
+MCP_LOG_OUT = Path.home() / "Library" / "Logs" / "paper-kite-mcp.log"
+MCP_LOG_ERR = Path.home() / "Library" / "Logs" / "paper-kite-mcp.err.log"
+WEB_LOG_OUT = Path.home() / "Library" / "Logs" / "paper-kite.log"
+WEB_LOG_ERR = Path.home() / "Library" / "Logs" / "paper-kite.err.log"
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+
+PUBLIC_STATIC_PATHS = frozenset(
+    {
+        "/styles.css",
+        "/manifest.webmanifest",
+        "/icons/icon-192.png",
+        "/icons/icon-512.png",
+        "/icons/apple-touch-icon.png",
+        "/apple-touch-icon.png",
+    }
+)
 
 oidc.load_env_file()
 OIDC_SERVICE = oidc.OidcService(oidc.OidcConfig.from_env())
@@ -56,6 +89,104 @@ _token_cache: dict[str, int] = {}
 QUOTE_TTL = 3.0
 CANDLE_TTL = 60.0
 
+_kite_status: dict[str, Any] = {
+    "ok": True,
+    "auth_expired": False,
+    "message": "",
+    "reauth_cmd": "kite auth login",
+    "checked_at": "",
+}
+
+
+def _set_kite_status(ok: bool, *, auth_expired: bool = False, message: str = "") -> None:
+    _kite_status.update(
+        {
+            "ok": ok,
+            "auth_expired": auth_expired,
+            "message": message,
+            "reauth_cmd": "kite auth login",
+            "checked_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    )
+
+
+def get_kite_status() -> dict[str, Any]:
+    return dict(_kite_status)
+
+
+def search_instruments(query: str, limit: int = 12) -> list[dict[str, Any]]:
+    """Offline instrument search using the local `kite` CLI instrument cache.
+
+    Filters to cash-segment NSE/BSE EQ instruments (supported for CNC paper trades).
+    """
+    q = (query or "").strip()
+    if len(q) < 1:
+        return []
+    safe_limit = max(1, min(int(limit or 12), 25))
+    raw_limit = max(safe_limit * 8, 80)
+    try:
+        proc = subprocess.run(
+            ["kite", "--json", "market", "search", q, "--limit", str(raw_limit)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except FileNotFoundError as exc:
+        raise paper.KiteCLIError("error: `kite` CLI not found on PATH.") from exc
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()
+        if paper.is_kite_auth_error(msg):
+            raise paper.KiteAuthError(msg)
+        raise paper.KiteCLIError(msg or "Instrument search failed.")
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise paper.KiteCLIError(f"Could not parse search results: {exc}") from exc
+
+    q_up = q.upper()
+    if ":" in q_up:
+        ex_filter, sym_q = q_up.split(":", 1)
+    else:
+        ex_filter, sym_q = "", q_up
+
+    matches = data.get("matches") if isinstance(data, dict) else []
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in matches or []:
+        if not isinstance(item, dict):
+            continue
+        ex = str(item.get("exchange") or "").upper()
+        ts = str(item.get("tradingsymbol") or "").upper()
+        itype = str(item.get("instrument_type") or "").upper()
+        if ex not in ("NSE", "BSE") or itype != "EQ" or not ts:
+            continue
+        if ex_filter and ex != ex_filter:
+            continue
+        full = f"{ex}:{ts}"
+        if full in seen:
+            continue
+        seen.add(full)
+        results.append(
+            {
+                "symbol": full,
+                "exchange": ex,
+                "tradingsymbol": ts,
+                "name": str(item.get("name") or "").strip(),
+                "instrument_type": itype,
+            }
+        )
+
+    results.sort(
+        key=lambda r: (
+            0 if r["tradingsymbol"] == sym_q else (1 if r["tradingsymbol"].startswith(sym_q) else 2),
+            0 if r["exchange"] == "NSE" else 1,
+            len(r["tradingsymbol"]),
+            r["tradingsymbol"],
+        )
+    )
+    return results[:safe_limit]
+
 
 def ensure_watchlist(ledger: dict[str, Any]) -> list[str]:
     wl = ledger.get("watchlist")
@@ -79,7 +210,15 @@ def get_quotes_cached(symbols: list[str]) -> dict[str, dict[str, Any]]:
         else:
             missing.append(s)
     if missing:
-        fetched = paper.fetch_quotes(missing)
+        try:
+            fetched = paper.fetch_quotes(missing)
+        except paper.KiteAuthError as exc:
+            _set_kite_status(False, auth_expired=True, message=str(exc))
+            raise
+        except paper.KiteCLIError as exc:
+            _set_kite_status(False, auth_expired=False, message=str(exc))
+            raise
+        _set_kite_status(True)
         for s, q in fetched.items():
             if isinstance(q, dict):
                 _quote_cache[s] = (now, q)
@@ -160,19 +299,374 @@ def get_candles_cached(symbol: str, interval: str) -> list[dict[str, Any]]:
     return parsed
 
 
+IST_TZ = dt.timezone(dt.timedelta(hours=5, minutes=30))
+BENCHMARK_SYMBOL = "NSE:NIFTYBEES"
+BENCHMARK_TTL = 300.0
+_benchmark_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def get_market_status(now_utc: dt.datetime | None = None) -> dict[str, Any]:
+    """Return NSE/BSE cash-market session status in IST."""
+    now = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(IST_TZ)
+    weekday = now.weekday()  # 0=Mon .. 6=Sun
+    hhmm = now.hour * 60 + now.minute
+    if weekday >= 5:
+        status, label = "CLOSED", "Closed (Weekend)"
+    elif 9 * 60 <= hhmm < 9 * 60 + 15:
+        status, label = "PRE-OPEN", "Pre-Open"
+    elif 9 * 60 + 15 <= hhmm < 15 * 60 + 30:
+        status, label = "OPEN", "Market Open"
+    else:
+        status, label = "CLOSED", "Closed (Last Close)"
+    return {
+        "status": status,
+        "label": label,
+        "ist_time": now.strftime("%Y-%m-%d %H:%M IST"),
+    }
+
+
+def _normalize_tag(raw: Any) -> str:
+    tag = str(raw or "").strip().lower()
+    if not tag:
+        return ""
+    # Keep concise alphanumeric/hyphen/underscore tags
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in tag)
+    return cleaned.strip("-_")[:24]
+
+
+def _should_trigger_pending(order: dict[str, Any], ltp: float) -> bool:
+    if ltp <= 0:
+        return False
+    target = float(order.get("price", 0) or 0)
+    if target <= 0:
+        return False
+    otype = str(order.get("order_type", "LIMIT")).upper()
+    side = str(order.get("side", "BUY")).upper()
+    if otype == "LIMIT":
+        return (ltp <= target) if side == "BUY" else (ltp >= target)
+    if otype == "SL":
+        return (ltp >= target) if side == "BUY" else (ltp <= target)
+    return False
+
+
+def _record_daily_snapshot(ledger: dict[str, Any], cash: float, holdings_value: float, invested: float) -> bool:
+    """Append or update today's (IST) portfolio equity snapshot in ledger."""
+    today = dt.datetime.now(IST_TZ).strftime("%Y-%m-%d")
+    equity = round(cash + holdings_value, 2)
+    snap = {
+        "date": today,
+        "equity": equity,
+        "cash": round(cash, 2),
+        "holdings_value": round(holdings_value, 2),
+        "invested": round(invested, 2),
+    }
+    snaps = ledger.setdefault("snapshots", [])
+    if not isinstance(snaps, list):
+        snaps = []
+        ledger["snapshots"] = snaps
+    if snaps and snaps[-1].get("date") == today:
+        prev = snaps[-1]
+        if (
+            abs(float(prev.get("equity", 0)) - equity) < 0.01
+            and abs(float(prev.get("cash", 0)) - snap["cash"]) < 0.01
+            and abs(float(prev.get("invested", 0)) - snap["invested"]) < 0.01
+        ):
+            return False
+        snaps[-1] = snap
+        return True
+    snaps.append(snap)
+    if len(snaps) > 365:
+        del snaps[:-365]
+    return True
+
+
+def build_symbol_breakdown(
+    trades: list[dict[str, Any]],
+    holdings_list: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_sym: dict[str, dict[str, Any]] = {}
+
+    def ensure(sym: str) -> dict[str, Any]:
+        return by_sym.setdefault(
+            sym,
+            {
+                "symbol": sym,
+                "buys": 0,
+                "sells": 0,
+                "bought_qty": 0,
+                "sold_qty": 0,
+                "open_qty": 0,
+                "turnover": 0.0,
+                "charges": 0.0,
+                "stt": 0.0,
+                "realized_pnl": 0.0,
+                "unrealized_pnl": 0.0,
+            },
+        )
+
+    for t in trades:
+        sym = str(t.get("symbol", "")).upper()
+        if not sym:
+            continue
+        row = ensure(sym)
+        side = str(t.get("side", "")).upper()
+        qty = int(t.get("qty", 0) or 0)
+        gross = float(t.get("gross", qty * float(t.get("price", 0) or 0)) or 0.0)
+        row["turnover"] += gross
+        row["charges"] += float(t.get("charges", 0.0) or 0.0)
+        row["stt"] += float(t.get("stt", 0.0) or 0.0)
+        if side == "BUY":
+            row["buys"] += 1
+            row["bought_qty"] += qty
+        elif side == "SELL":
+            row["sells"] += 1
+            row["sold_qty"] += qty
+            row["realized_pnl"] += float(t.get("realized_pnl", 0.0) or 0.0)
+
+    for h in holdings_list:
+        sym = str(h.get("symbol", "")).upper()
+        if not sym:
+            continue
+        row = ensure(sym)
+        row["open_qty"] = int(h.get("qty", 0) or 0)
+        row["unrealized_pnl"] = float(h.get("pnl", 0.0) or 0.0)
+
+    out: list[dict[str, Any]] = []
+    for sym, r in by_sym.items():
+        net_pnl = r["realized_pnl"] + r["unrealized_pnl"]
+        fee_drag = (r["charges"] / r["turnover"] * 100.0) if r["turnover"] > 0 else 0.0
+        out.append(
+            {
+                "symbol": sym,
+                "trades": r["buys"] + r["sells"],
+                "buys": r["buys"],
+                "sells": r["sells"],
+                "open_qty": r["open_qty"],
+                "charges": round(r["charges"], 2),
+                "stt": round(r["stt"], 2),
+                "realized_pnl": round(r["realized_pnl"], 2),
+                "unrealized_pnl": round(r["unrealized_pnl"], 2),
+                "net_pnl": round(net_pnl, 2),
+                "fee_drag_pct": round(fee_drag, 3),
+            }
+        )
+    out.sort(key=lambda x: (-abs(x["net_pnl"]), -x["charges"], x["symbol"]))
+    return out
+
+
+def build_benchmark_payload(symbol: str = BENCHMARK_SYMBOL) -> dict[str, Any]:
+    sym = paper.normalize_symbol(symbol or BENCHMARK_SYMBOL)
+    now = time.time()
+    cached = _benchmark_cache.get(sym)
+    if cached and (now - cached[0]) < BENCHMARK_TTL:
+        return cached[1]
+
+    with _lock:
+        ledger = paper.load_ledger()
+        starting_cash = float(ledger.get("starting_cash", paper.DEFAULT_CASH))
+        cash = float(ledger.get("cash", starting_cash))
+        holdings = dict(ledger.get("holdings", {}))
+        trades = list(ledger.get("trades", []))
+        snaps = list(ledger.get("snapshots", []))
+        created_at = str(ledger.get("created_at", ""))[:10]
+
+    # Determine start date (earliest trade or snapshot or account creation)
+    candidates: list[str] = []
+    if created_at and len(created_at) == 10:
+        candidates.append(created_at)
+    if snaps and snaps[0].get("date"):
+        candidates.append(str(snaps[0]["date"])[:10])
+    if trades and trades[0].get("timestamp"):
+        candidates.append(str(trades[0]["timestamp"])[:10])
+    start_date = min(candidates) if candidates else dt.datetime.now(IST_TZ).strftime("%Y-%m-%d")
+
+    # Portfolio return from latest snapshot or live quote fallback
+    if snaps:
+        portfolio_equity = float(snaps[-1].get("equity", starting_cash))
+    else:
+        portfolio_equity = cash + sum(float(p["qty"]) * float(p["avg_price"]) for p in holdings.values())
+    portfolio_pct = ((portfolio_equity - starting_cash) / starting_cash * 100.0) if starting_cash else 0.0
+
+    bench_start = 0.0
+    bench_end = 0.0
+    bench_pct = 0.0
+    bench_start_date = start_date
+    bench_end_date = ""
+    error_msg = ""
+    series: list[dict[str, Any]] = []
+
+    try:
+        candles = get_candles_cached(sym, "day")
+        if candles:
+            eligible = [c for c in candles if str(c["time"]) >= start_date]
+            if not eligible:
+                eligible = candles[-2:] if len(candles) >= 2 else candles[-1:]
+            bench_start = float(eligible[0]["close"])
+            bench_start_date = str(eligible[0]["time"])
+            bench_end = float(eligible[-1]["close"])
+            bench_end_date = str(eligible[-1]["time"])
+            if bench_start > 0:
+                bench_pct = (bench_end - bench_start) / bench_start * 100.0
+                series = [
+                    {
+                        "date": str(c["time"]),
+                        "bench_equity": round(starting_cash * (float(c["close"]) / bench_start), 2),
+                        "bench_pct": round(((float(c["close"]) - bench_start) / bench_start) * 100.0, 2),
+                    }
+                    for c in eligible
+                ]
+    except paper.KiteCLIError as exc:
+        error_msg = str(exc)
+
+    payload = {
+        "symbol": sym,
+        "start_date": bench_start_date,
+        "end_date": bench_end_date,
+        "portfolio_pct": round(portfolio_pct, 2),
+        "benchmark_pct": round(bench_pct, 2),
+        "alpha_pct": round(portfolio_pct - bench_pct, 2),
+        "benchmark_start": round(bench_start, 2),
+        "benchmark_end": round(bench_end, 2),
+        "series": series,
+        "error": error_msg,
+    }
+    _benchmark_cache[sym] = (now, payload)
+    return payload
+
+
+def _build_holdings_csv() -> str:
+    state = build_state_payload()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["symbol", "qty", "avg_price", "ltp", "invested", "current_value", "pnl", "pnl_pct"])
+    for h in state["holdings"]:
+        w.writerow([h["symbol"], h["qty"], h["avg_price"], h["ltp"], h["invested"], h["current_value"], h["pnl"], h["pnl_pct"]])
+    return buf.getvalue()
+
+
+def _build_trades_csv() -> str:
+    with _lock:
+        ledger = paper.load_ledger()
+        trades = list(ledger.get("trades", []))
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "timestamp", "side", "product", "symbol", "qty", "price", "price_source", "gross", "charges", "stt", "net", "realized_pnl", "tag", "note"])
+    for t in trades:
+        w.writerow([
+            t.get("id", ""),
+            t.get("timestamp", ""),
+            t.get("side", ""),
+            t.get("product", "CNC"),
+            t.get("symbol", ""),
+            t.get("qty", 0),
+            t.get("price", 0),
+            t.get("price_source", ""),
+            t.get("gross", 0),
+            t.get("charges", 0),
+            t.get("stt", 0),
+            t.get("net", 0),
+            t.get("realized_pnl", 0),
+            t.get("tag", ""),
+            t.get("note", ""),
+        ])
+    return buf.getvalue()
+
+
+def process_pending_orders(quotes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Evaluate open LIMIT/SL pending orders against live quotes and fill triggered ones."""
+    with _lock:
+        ledger = paper.load_ledger()
+        pending = list(ledger.get("pending_orders", []))
+    if not pending or not quotes:
+        return []
+
+    to_fill: list[tuple[dict[str, Any], float]] = []
+    for order in pending:
+        if order.get("status", "OPEN") != "OPEN":
+            continue
+        sym = paper.normalize_symbol(str(order.get("symbol", "")))
+        q = quotes.get(sym)
+        ltp = float(q.get("last_price", 0.0) or 0.0) if q else 0.0
+        if _should_trigger_pending(order, ltp):
+            to_fill.append((order, ltp))
+
+    filled: list[dict[str, Any]] = []
+    for order, ltp in to_fill:
+        try:
+            res = execute_paper_order(
+                {
+                    "symbol": order["symbol"],
+                    "side": order["side"],
+                    "qty": order["qty"],
+                    "order_type": "LIMIT_SIM",
+                    "price": ltp,
+                    "note": f"[Auto-filled {order['order_type']} #{order['id']} @ {order['price']}] {order.get('note', '')}".strip(),
+                    "tag": order.get("tag", ""),
+                    "_price_source": f"{order['order_type'].lower()}_trigger",
+                }
+            )
+            filled.append(res["trade"])
+            with _lock:
+                ledger = paper.load_ledger()
+                ledger["pending_orders"] = [o for o in ledger.get("pending_orders", []) if o.get("id") != order["id"]]
+                paper.save_ledger(ledger)
+        except Exception:
+            # Keep order open if cash/holdings check fails at trigger time
+            continue
+    return filled
+
+
+def get_coach_config(ledger: dict[str, Any] | None = None) -> dict[str, Any]:
+    if ledger is None:
+        with _lock:
+            ledger = paper.load_ledger()
+    return coach.normalize_coach_config(ledger.get("coach_config"))
+
+
+def save_coach_config(updates: dict[str, Any]) -> dict[str, Any]:
+    with _lock:
+        ledger = paper.load_ledger()
+        merged = dict(coach.normalize_coach_config(ledger.get("coach_config")))
+        merged.update(updates or {})
+        normalized = coach.normalize_coach_config(merged)
+        ledger["coach_config"] = normalized
+        paper.save_ledger(ledger)
+    return normalized
+
+
 def build_state_payload() -> dict[str, Any]:
     with _lock:
         ledger = paper.load_ledger()
         watchlist = list(ensure_watchlist(ledger))
         holdings_raw = dict(ledger.get("holdings", {}))
+        pending_orders = list(ledger.get("pending_orders", []))
         trades = list(ledger.get("trades", []))
         starting_cash = float(ledger.get("starting_cash", paper.DEFAULT_CASH))
         cash = float(ledger.get("cash", starting_cash))
         realized_pnl = float(ledger.get("realized_pnl", 0.0))
         total_charges = float(ledger.get("total_charges", 0.0))
 
-    all_symbols = list(dict.fromkeys([*watchlist, *holdings_raw.keys()]))
-    quotes = get_quotes_cached(all_symbols) if all_symbols else {}
+    pending_syms = [paper.normalize_symbol(str(o.get("symbol", ""))) for o in pending_orders if o.get("symbol")]
+    all_symbols = list(dict.fromkeys([*watchlist, *holdings_raw.keys(), *pending_syms]))
+    quotes: dict[str, dict[str, Any]] = {}
+    if all_symbols:
+        try:
+            quotes = get_quotes_cached(all_symbols)
+        except paper.KiteCLIError:
+            # Keep returning ledger state so the UI can show the stale-session banner
+            # instead of failing the entire dashboard.
+            quotes = {}
+
+    just_filled = process_pending_orders(quotes) if quotes and pending_orders else []
+    if just_filled:
+        with _lock:
+            ledger = paper.load_ledger()
+            holdings_raw = dict(ledger.get("holdings", {}))
+            pending_orders = list(ledger.get("pending_orders", []))
+            trades = list(ledger.get("trades", []))
+            cash = float(ledger.get("cash", starting_cash))
+            realized_pnl = float(ledger.get("realized_pnl", 0.0))
+            total_charges = float(ledger.get("total_charges", 0.0))
 
     watchlist_items: list[dict[str, Any]] = []
     for sym in watchlist:
@@ -229,13 +723,33 @@ def build_state_payload() -> dict[str, Any]:
             }
         )
 
+    # Enrich pending orders with live LTP
+    pending_enriched: list[dict[str, Any]] = []
+    for o in pending_orders:
+        sym = paper.normalize_symbol(str(o.get("symbol", "")))
+        q = quotes.get(sym, {})
+        ltp = float(q.get("last_price", 0.0) or 0.0)
+        pending_enriched.append({**o, "ltp": round(ltp, 2)})
+
+    # Persist daily equity snapshot whenever we have quotes (or no holdings)
+    snapshots: list[dict[str, Any]] = []
+    with _lock:
+        ledger = paper.load_ledger()
+        if quotes or not holdings_raw:
+            if _record_daily_snapshot(ledger, cash, market_value, invested):
+                paper.save_ledger(ledger)
+        snapshots = list(ledger.get("snapshots", []))
+
     total_equity = cash + market_value
     overall_pnl = total_equity - starting_cash
     overall_pnl_pct = (overall_pnl / starting_cash * 100.0) if starting_cash else 0.0
+    tags = sorted({str(t.get("tag", "")) for t in trades if t.get("tag")})
 
     return {
         "mode": "PAPER_TRADING",
         "ledger_path": str(paper.LEDGER_PATH),
+        "kite_status": get_kite_status(),
+        "market_status": get_market_status(),
         "summary": {
             "starting_cash": round(starting_cash, 2),
             "cash": round(cash, 2),
@@ -250,14 +764,22 @@ def build_state_payload() -> dict[str, Any]:
         },
         "watchlist": watchlist_items,
         "holdings": holdings_list,
+        "pending_orders": pending_enriched,
+        "just_filled": just_filled,
         "trades": list(reversed(trades)),
+        "tags": tags,
+        "snapshots": snapshots,
+        "symbol_breakdown": build_symbol_breakdown(trades, holdings_list),
+        "coach_config": get_coach_config(ledger),
     }
 
 
 def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     sym = paper.normalize_symbol(str(payload.get("symbol", "")))
     side = str(payload.get("side", "")).upper()
+    order_type = str(payload.get("order_type", "") or "").upper()
     note = str(payload.get("note", "") or "").strip()
+    tag = _normalize_tag(payload.get("tag", ""))
     try:
         qty = int(payload.get("qty", 0))
     except (TypeError, ValueError):
@@ -268,11 +790,43 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Quantity must be greater than 0.")
 
     raw_price = payload.get("price")
+
+    # Queue pending LIMIT or SL order if requested
+    if order_type in {"LIMIT", "SL"}:
+        if raw_price is None or str(raw_price).strip() == "":
+            raise ValueError(f"Target price is required for {order_type} orders.")
+        target = float(raw_price)
+        if target <= 0:
+            raise ValueError("Target price must be greater than 0.")
+        with _lock:
+            ledger = paper.load_ledger()
+            if side == "SELL":
+                owned = int(ledger.get("holdings", {}).get(sym, {}).get("qty", 0))
+                if owned < qty:
+                    raise ValueError(f"Insufficient holdings for {sym}. Own {owned}, tried to queue SELL {qty}.")
+            pending = ledger.setdefault("pending_orders", [])
+            next_id = max((int(o.get("id", 0)) for o in pending), default=0) + 1
+            order = {
+                "id": next_id,
+                "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "symbol": sym,
+                "side": side,
+                "order_type": order_type,
+                "qty": qty,
+                "price": round(target, 2),
+                "note": note,
+                "tag": tag,
+                "status": "OPEN",
+            }
+            pending.append(order)
+            paper.save_ledger(ledger)
+        return {"pending_order": order, "status": "PENDING"}
+
     if raw_price is not None and str(raw_price).strip() != "":
         price = float(raw_price)
         if price <= 0:
             raise ValueError("Price must be greater than 0.")
-        price_source = "limit_sim"
+        price_source = str(payload.get("_price_source") or "limit_sim")
     else:
         quotes = get_quotes_cached([sym])
         q = quotes.get(sym)
@@ -283,6 +837,7 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
 
     charges_detail = paper.fetch_charges(sym, side, qty, price)
     charges = round(float(charges_detail.get("total", 0.0)), 2)
+    stt = round(float(charges_detail.get("transaction_tax", 0.0) or 0.0), 2)
     gross = round(price * qty, 2)
 
     with _lock:
@@ -330,13 +885,366 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
             "price_source": price_source,
             "gross": gross,
             "charges": charges,
+            "stt": stt,
             "net": net,
             "realized_pnl": realized,
+            "tag": tag,
             "note": note,
         }
         ledger["trades"].append(trade)
         paper.save_ledger(ledger)
     return {"trade": trade, "charges_detail": charges_detail}
+
+
+def _read_coach_env() -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not COACH_ENV_FILE.exists():
+        return out
+    for raw_line in COACH_ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _write_coach_env(updates: dict[str, str], *, remove_keys: tuple[str, ...] = ()) -> None:
+    env = _read_coach_env()
+    for rk in remove_keys:
+        env.pop(rk, None)
+    for k, v in updates.items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = str(v).strip()
+    COACH_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={v}" for k, v in env.items()]
+    tmp = COACH_ENV_FILE.with_suffix(".env.tmp")
+    tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, COACH_ENV_FILE)
+
+
+def _get_coach_api_key(provider: str, env: dict[str, str] | None = None) -> str:
+    data = env if env is not None else _read_coach_env()
+    key = data.get("COACH_API_KEY", "").strip()
+    if key:
+        return key
+    if provider == "openrouter":
+        return data.get("OPENROUTER_API_KEY", "").strip() or os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if provider == "openai":
+        return data.get("OPENAI_API_KEY", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+    if provider == "anthropic":
+        return data.get("ANTHROPIC_API_KEY", "").strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    return ""
+
+
+def _build_coach_context_payload(symbol: str = "NSE:NIFTYBEES", interval: str = "day") -> tuple[dict[str, Any], dict[str, Any]]:
+    st = build_state_payload()
+    sym = paper.normalize_symbol(symbol) if symbol else "NSE:NIFTYBEES"
+    iv = interval if interval in INTERVAL_DAYS else "day"
+    candles: list[dict[str, Any]] = []
+    quotes: dict[str, dict[str, Any]] = {}
+    try:
+        candles = get_candles_cached(sym, iv)
+    except Exception:
+        candles = []
+    try:
+        quotes = get_quotes_cached([sym])
+    except Exception:
+        quotes = {}
+    active_quote = quotes.get(sym)
+    chart_ex = coach.explain_chart(
+        symbol=sym,
+        interval=iv,
+        candles=candles,
+        quote=active_quote,
+        config=st["coach_config"],
+    )
+    ctx = coach.build_chat_context(
+        summary=st["summary"],
+        holdings=st["holdings"],
+        trades=st["trades"],
+        pending_orders=st["pending_orders"],
+        market_status=st["market_status"],
+        active_symbol=sym,
+        active_interval=iv,
+        active_quote=active_quote,
+        chart_explain=chart_ex,
+        config=st["coach_config"],
+    )
+    return ctx, st["coach_config"]
+
+
+def _read_mcp_env() -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not MCP_ENV_FILE.exists():
+        return out
+    for raw_line in MCP_ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _write_mcp_env(updates: dict[str, str]) -> None:
+    env = _read_mcp_env()
+    env.update(updates)
+    MCP_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={v}" for k, v in env.items()]
+    tmp = MCP_ENV_FILE.with_suffix(".env.tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, MCP_ENV_FILE)
+
+
+def _redact_secrets(text: str, env: dict[str, str]) -> str:
+    res = text
+    for key in ("PAPER_KITE_MCP_TOKEN", "PAPER_KITE_MCP_SECRET_PATH"):
+        val = env.get(key, "")
+        if val and len(val) >= 6:
+            res = res.replace(val, "[REDACTED]")
+    return res
+
+
+def _tail_file(path: Path, lines: int = 30, env: dict[str, str] | None = None) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        if env:
+            return [_redact_secrets(line, env) for line in raw_lines]
+        return raw_lines
+    except Exception:
+        return []
+
+
+def _probe_url(url: str, timeout: float = 2.0) -> dict[str, Any]:
+    t0 = time.monotonic()
+    try:
+        r = requests.get(url, timeout=timeout)
+        latency_ms = round((time.monotonic() - t0) * 1000, 1)
+        payload = None
+        try:
+            payload = r.json()
+        except Exception:
+            pass
+        return {
+            "url": url,
+            "ok": r.status_code == 200 and bool(payload and payload.get("ok")),
+            "status_code": r.status_code,
+            "latency_ms": latency_ms,
+            "error": None,
+        }
+    except Exception as exc:
+        latency_ms = round((time.monotonic() - t0) * 1000, 1)
+        return {
+            "url": url,
+            "ok": False,
+            "status_code": None,
+            "latency_ms": latency_ms,
+            "error": str(exc),
+        }
+
+
+def _launchd_info(label: str) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(["launchctl", "list", label], capture_output=True, text=True, check=False, timeout=2.0)
+        if proc.returncode != 0:
+            return {"label": label, "loaded": False, "pid": None, "last_exit": None}
+        pid = None
+        last_exit = None
+        for line in proc.stdout.splitlines():
+            if '"PID"' in line:
+                parts = line.split("=", 1)
+                if len(parts) == 2:
+                    raw = parts[1].strip().rstrip(";")
+                    if raw.isdigit():
+                        pid = int(raw)
+            elif '"LastExitStatus"' in line:
+                parts = line.split("=", 1)
+                if len(parts) == 2:
+                    raw = parts[1].strip().rstrip(";")
+                    if raw.lstrip("-").isdigit():
+                        last_exit = int(raw)
+        return {"label": label, "loaded": True, "pid": pid, "last_exit": last_exit}
+    except Exception:
+        return {"label": label, "loaded": False, "pid": None, "last_exit": None}
+
+
+def _check_mcp_clients() -> list[dict[str, Any]]:
+    candidates = [
+        ("Antigravity", Path.home() / ".gemini" / "config" / "mcp_config.json"),
+        ("Claude Desktop", Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"),
+    ]
+    out: list[dict[str, Any]] = []
+    for name, cfg_path in candidates:
+        registered = False
+        transport = None
+        if cfg_path.exists():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                entry = (data.get("mcpServers") or {}).get("paper-kite")
+                if isinstance(entry, dict):
+                    registered = True
+                    transport = "http" if "url" in entry else "stdio"
+            except Exception:
+                pass
+        out.append({"name": name, "path": str(cfg_path), "registered": registered, "transport": transport})
+    return out
+
+
+def build_settings_status() -> dict[str, Any]:
+    with _lock:
+        ledger = paper.load_ledger()
+    ledger_size = paper.LEDGER_PATH.stat().st_size if paper.LEDGER_PATH.exists() else 0
+
+    mcp_env = _read_mcp_env()
+    public_host = mcp_env.get("PAPER_KITE_PUBLIC_MCP_HOST", "").strip()
+    rate_limit = int(mcp_env.get("PAPER_KITE_MCP_RATE_LIMIT", "60") or "60")
+    local_probe = _probe_url(f"{MCP_LOCAL_URL}/healthz", timeout=1.5)
+    mcp_launchd = _launchd_info(MCP_LAUNCHD_LABEL)
+    web_launchd = _launchd_info(WEB_LAUNCHD_LABEL)
+
+    kite_path = shutil.which("kite") or str(Path.home() / ".local" / "bin" / "kite")
+    kite_ok = Path(kite_path).exists()
+
+    oidc_cfg = OIDC_SERVICE.config
+    return {
+        "general": {
+            "mode": "PAPER_TRADING",
+            "host": HOST,
+            "port": PORT,
+            "ledger_path": str(paper.LEDGER_PATH),
+            "ledger_size_bytes": ledger_size,
+            "starting_cash": round(float(ledger.get("starting_cash", paper.DEFAULT_CASH)), 2),
+            "holding_count": len(ledger.get("holdings", {}) or {}),
+            "trade_count": len(ledger.get("trades", []) or []),
+            "watchlist_count": len(ledger.get("watchlist", []) or []),
+            "snapshot_count": len(ledger.get("equity_snapshots", []) or []),
+            "kite_cli_path": kite_path,
+            "kite_cli_available": kite_ok,
+        },
+        "mcp": {
+            "configured": MCP_ENV_FILE.exists(),
+            "env_file_path": str(MCP_ENV_FILE),
+            "local_url": MCP_LOCAL_URL,
+            "public_host": public_host,
+            "bearer_endpoint": f"https://{public_host}/mcp" if public_host else f"{MCP_LOCAL_URL}/mcp",
+            "secret_path_endpoint": f"https://{public_host}/mcp/<secret-from-mcp.env>" if public_host else "",
+            "token_configured": bool(mcp_env.get("PAPER_KITE_MCP_TOKEN")),
+            "secret_path_configured": bool(mcp_env.get("PAPER_KITE_MCP_SECRET_PATH")),
+            "rate_limit_per_min": rate_limit,
+            "live_health": local_probe,
+            "launchd": mcp_launchd,
+            "capabilities": {"tools": 11, "resources": 3, "prompts": 2},
+            "clients": _check_mcp_clients(),
+            "stdio_snippet": {
+                "mcpServers": {
+                    "paper-kite": {
+                        "command": str(ROOT / ".venv" / "bin" / "python"),
+                        "args": [str(ROOT / "mcp_server.py")],
+                        "env": {
+                            "PATH": "/Users/gauravsingh/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                        },
+                    }
+                }
+            },
+            "logs": {
+                "out": _tail_file(MCP_LOG_OUT, lines=30, env=mcp_env),
+                "err": _tail_file(MCP_LOG_ERR, lines=30, env=mcp_env),
+            },
+        },
+        "coach": {
+            **get_coach_config(ledger),
+            "api_key_configured": bool(_get_coach_api_key(get_coach_config(ledger)["llm_provider"])),
+            "base_url": _read_coach_env().get("COACH_BASE_URL", ""),
+            "env_file_path": str(COACH_ENV_FILE),
+        },
+        "auth": {
+            "oidc_enabled": oidc_cfg.enabled,
+            "oidc_only": oidc_cfg.oidc_only,
+            "provider_name": oidc_cfg.provider_name,
+            "issuer": oidc_cfg.issuer,
+            "client_id": oidc_cfg.client_id,
+            "allowed_group": oidc_cfg.allowed_group,
+            "allowed_emails_count": len(oidc_cfg.allowed_emails),
+            "session_ttl_seconds": oidc_cfg.session_ttl_seconds,
+            "env_file_exists": oidc.DEFAULT_ENV_FILE.exists(),
+        },
+        "system": {
+            "python_version": platform.python_version(),
+            "platform": platform.platform(),
+            "server_uptime_sec": int(time.time() - SERVER_STARTED_AT),
+            "web_launchd": web_launchd,
+            "mcp_launchd": mcp_launchd,
+            "web_logs": {
+                "out": _tail_file(WEB_LOG_OUT, lines=20),
+                "err": _tail_file(WEB_LOG_ERR, lines=20),
+            },
+        },
+    }
+
+
+def _handle_mcp_settings_action(body: dict[str, Any]) -> dict[str, Any]:
+    action = str(body.get("action", "")).strip().lower()
+    if action == "restart":
+        uid = os.getuid()
+        proc = subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{uid}/{MCP_LAUNCHD_LABEL}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        if proc.returncode != 0:
+            raise ValueError((proc.stderr or proc.stdout).strip() or "Failed to restart MCP LaunchAgent.")
+        time.sleep(0.8)
+        return {"ok": True, "action": "restart", "health": _probe_url(f"{MCP_LOCAL_URL}/healthz", timeout=2.0)}
+
+    if action == "probe":
+        mcp_env = _read_mcp_env()
+        public_host = mcp_env.get("PAPER_KITE_PUBLIC_MCP_HOST", "").strip()
+        local_probe = _probe_url(f"{MCP_LOCAL_URL}/healthz", timeout=2.0)
+        public_probe = _probe_url(f"https://{public_host}/healthz", timeout=4.0) if public_host else None
+        return {"ok": True, "action": "probe", "local": local_probe, "public": public_probe}
+
+    if action == "update_config":
+        updates: dict[str, str] = {}
+        if "rate_limit_per_min" in body:
+            rl = int(body["rate_limit_per_min"])
+            if rl < 1 or rl > 1000:
+                raise ValueError("rate_limit_per_min must be between 1 and 1000.")
+            updates["PAPER_KITE_MCP_RATE_LIMIT"] = str(rl)
+        if "public_host" in body:
+            ph = str(body["public_host"] or "").strip().lower()
+            if "/" in ph or " " in ph:
+                raise ValueError("public_host must be a bare hostname (no protocol or slashes).")
+            updates["PAPER_KITE_PUBLIC_MCP_HOST"] = ph
+        if not updates:
+            raise ValueError("No valid settings provided.")
+        _write_mcp_env(updates)
+        # Restart MCP service so updated settings take effect immediately
+        uid = os.getuid()
+        subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{uid}/{MCP_LAUNCHD_LABEL}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        time.sleep(0.8)
+        return {
+            "ok": True,
+            "action": "update_config",
+            "updated": list(updates.keys()),
+            "health": _probe_url(f"{MCP_LOCAL_URL}/healthz", timeout=2.0),
+        }
+
+    raise ValueError("action must be 'restart', 'probe', or 'update_config'.")
 
 
 def _render_auth_page(title: str, body_html: str) -> bytes:
@@ -557,8 +1465,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._handle_logout()
                     return
 
-                # Public static CSS for styling; everything else requires a session.
-                if path != "/styles.css" and not self._current_session():
+                # Public static assets (CSS, PWA manifest, icons); everything else requires a session.
+                if path not in PUBLIC_STATIC_PATHS and not self._current_session():
                     if path.startswith("/api/"):
                         self._send_json(401, {"error": "Authentication required"})
                     else:
@@ -598,6 +1506,72 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 self._send_json(200, build_state_payload())
                 return
+            if path == "/api/search":
+                q = qs.get("q", [""])[0]
+                limit_raw = qs.get("limit", ["12"])[0]
+                try:
+                    limit = int(limit_raw)
+                except ValueError:
+                    limit = 12
+                self._send_json(200, {"query": q, "results": search_instruments(q, limit)})
+                return
+            if path == "/api/benchmark":
+                sym = qs.get("symbol", [BENCHMARK_SYMBOL])[0]
+                self._send_json(200, build_benchmark_payload(sym))
+                return
+            if path in ("/api/export/holdings.csv", "/api/export/trades.csv"):
+                csv_text = _build_holdings_csv() if path.endswith("holdings.csv") else _build_trades_csv()
+                fname = "paper-kite-holdings.csv" if path.endswith("holdings.csv") else "paper-kite-trades.csv"
+                body = csv_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/settings/status":
+                self._send_json(200, build_settings_status())
+                return
+            if path == "/api/coach/config":
+                self._send_json(200, {"config": get_coach_config()})
+                return
+            if path == "/api/coach/explain":
+                sym = paper.normalize_symbol(qs.get("symbol", ["NSE:NIFTYBEES"])[0])
+                interval = qs.get("interval", ["day"])[0]
+                candles = get_candles_cached(sym, interval)
+                quotes = get_quotes_cached([sym])
+                cfg = get_coach_config()
+                self._send_json(
+                    200,
+                    coach.explain_chart(
+                        symbol=sym,
+                        interval=interval,
+                        candles=candles,
+                        quote=quotes.get(sym),
+                        config=cfg,
+                    ),
+                )
+                return
+            if path == "/api/coach/debrief":
+                st = build_state_payload()
+                self._send_json(
+                    200,
+                    coach.build_portfolio_debrief(
+                        summary=st["summary"],
+                        holdings=st["holdings"],
+                        trades=st["trades"],
+                        symbol_breakdown=st["symbol_breakdown"],
+                        config=st["coach_config"],
+                    ),
+                )
+                return
+            if path == "/api/coach/context":
+                sym = qs.get("symbol", ["NSE:NIFTYBEES"])[0]
+                iv = qs.get("interval", ["day"])[0]
+                ctx, cfg = _build_coach_context_payload(sym, iv)
+                self._send_json(200, {"context": ctx, "provider": cfg["llm_provider"], "model": cfg["llm_model"]})
+                return
             if path == "/api/quotes":
                 raw_syms = qs.get("symbols", [""])[0]
                 syms = [s for s in raw_syms.split(",") if s.strip()]
@@ -612,6 +1586,17 @@ class Handler(BaseHTTPRequestHandler):
                     {"symbol": paper.normalize_symbol(sym), "interval": interval, "candles": candles},
                 )
                 return
+        except paper.KiteAuthError as exc:
+            _set_kite_status(False, auth_expired=True, message=str(exc))
+            self._send_json(
+                401,
+                {"error": str(exc), "auth_expired": True, "reauth_cmd": "kite auth login"},
+            )
+            return
+        except paper.KiteCLIError as exc:
+            _set_kite_status(False, auth_expired=False, message=str(exc))
+            self._send_json(502, {"error": str(exc), "auth_expired": False})
+            return
         except Exception as exc:
             self._send_json(400, {"error": str(exc)})
             return
@@ -619,6 +1604,8 @@ class Handler(BaseHTTPRequestHandler):
         # Static files
         if path == "/":
             file_path = WEB_DIR / "index.html"
+        elif path == "/apple-touch-icon.png":
+            file_path = WEB_DIR / "icons" / "apple-touch-icon.png"
         else:
             file_path = (WEB_DIR / path.lstrip("/")).resolve()
             if not str(file_path).startswith(str(WEB_DIR.resolve())):
@@ -670,6 +1657,18 @@ class Handler(BaseHTTPRequestHandler):
                 result = execute_paper_order(body)
                 self._send_json(200, result)
                 return
+            if path == "/api/pending/cancel":
+                oid = int(body.get("id", 0))
+                with _lock:
+                    ledger = paper.load_ledger()
+                    before = list(ledger.get("pending_orders", []))
+                    after = [o for o in before if int(o.get("id", 0)) != oid]
+                    if len(after) == len(before):
+                        raise ValueError(f"Pending order #{oid} not found.")
+                    ledger["pending_orders"] = after
+                    paper.save_ledger(ledger)
+                self._send_json(200, {"ok": True, "cancelled_id": oid})
+                return
             if path == "/api/watchlist":
                 action = str(body.get("action", "add")).lower()
                 sym = paper.normalize_symbol(str(body.get("symbol", "")))
@@ -704,6 +1703,172 @@ class Handler(BaseHTTPRequestHandler):
                     fresh["watchlist"] = wl
                     paper.save_ledger(fresh)
                 self._send_json(200, {"ok": True, "cash": round(cash, 2)})
+                return
+            if path == "/api/settings/mcp":
+                result = _handle_mcp_settings_action(body)
+                self._send_json(200, result)
+                return
+            if path == "/api/coach/config":
+                saved = save_coach_config(body)
+                self._send_json(200, {"ok": True, "config": saved})
+                return
+            if path == "/api/settings/coach/key":
+                updates: dict[str, str] = {}
+                remove_keys: list[str] = []
+                if body.get("clear_api_key"):
+                    remove_keys.extend(["COACH_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"])
+                elif "api_key" in body:
+                    raw_key = str(body.get("api_key") or "").strip()
+                    if raw_key:
+                        if "\n" in raw_key or "\r" in raw_key:
+                            raise ValueError("Invalid API key format.")
+                        updates["COACH_API_KEY"] = raw_key
+                if "base_url" in body:
+                    raw_url = str(body.get("base_url") or "").strip()
+                    if raw_url and not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+                        raise ValueError("Base URL must start with http:// or https://")
+                    if raw_url:
+                        updates["COACH_BASE_URL"] = raw_url
+                    else:
+                        remove_keys.append("COACH_BASE_URL")
+                _write_coach_env(updates, remove_keys=tuple(remove_keys))
+                cfg = get_coach_config()
+                env = _read_coach_env()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "api_key_configured": bool(_get_coach_api_key(cfg["llm_provider"], env)),
+                        "base_url": env.get("COACH_BASE_URL", ""),
+                    },
+                )
+                return
+            if path == "/api/settings/coach/probe":
+                cfg = get_coach_config()
+                env = _read_coach_env()
+                api_key = _get_coach_api_key(cfg["llm_provider"], env)
+                base_url = env.get("COACH_BASE_URL", "")
+                res = coach.call_llm_chat(
+                    messages=[{"role": "user", "content": "Reply with exactly: OK"}],
+                    config=cfg,
+                    context=None,
+                    api_key=api_key,
+                    base_url=base_url,
+                    timeout=20.0,
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "provider": res["provider"], "model": res["model"], "reply": res["reply"]},
+                )
+                return
+            if path == "/api/settings/coach/discover":
+                env = _read_coach_env()
+                custom_url = str(body.get("base_url") or env.get("COACH_BASE_URL", "") or "").strip()
+                servers = coach.discover_local_models(custom_url)
+                self._send_json(200, {"ok": True, "servers": servers})
+                return
+            if path == "/api/coach/chat":
+                messages = body.get("messages") or []
+                if not isinstance(messages, list):
+                    raise ValueError("messages must be a list.")
+                include_ctx = bool(body.get("include_context", True))
+                sym = str(body.get("symbol") or "NSE:NIFTYBEES")
+                iv = str(body.get("interval") or "day")
+                ctx = None
+                if include_ctx:
+                    ctx, cfg = _build_coach_context_payload(sym, iv)
+                else:
+                    cfg = get_coach_config()
+                env = _read_coach_env()
+                api_key = _get_coach_api_key(cfg["llm_provider"], env)
+                base_url = env.get("COACH_BASE_URL", "")
+                res = coach.call_llm_chat(
+                    messages=messages,
+                    config=cfg,
+                    context=ctx,
+                    api_key=api_key,
+                    base_url=base_url,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "reply": res["reply"],
+                        "provider": res["provider"],
+                        "model": res["model"],
+                        "usage": res["usage"],
+                        "context_snapshot": ctx,
+                    },
+                )
+                return
+            if path == "/api/coach/chat/stream":
+                messages = body.get("messages") or []
+                if not isinstance(messages, list):
+                    raise ValueError("messages must be a list.")
+                include_ctx = bool(body.get("include_context", True))
+                sym = str(body.get("symbol") or "NSE:NIFTYBEES")
+                iv = str(body.get("interval") or "day")
+                ctx = None
+                if include_ctx:
+                    ctx, cfg = _build_coach_context_payload(sym, iv)
+                else:
+                    cfg = get_coach_config()
+                env = _read_coach_env()
+                api_key = _get_coach_api_key(cfg["llm_provider"], env)
+                base_url = env.get("COACH_BASE_URL", "")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                try:
+                    for ev in coach.stream_llm_chat(
+                        messages=messages,
+                        config=cfg,
+                        context=ctx,
+                        api_key=api_key,
+                        base_url=base_url,
+                    ):
+                        line = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if path == "/api/coach/check":
+                sym = paper.normalize_symbol(str(body.get("symbol", "")))
+                side = str(body.get("side", "BUY")).upper()
+                order_type = str(body.get("order_type", "MARKET")).upper()
+                qty = int(body.get("qty", 1))
+                price = float(body.get("price", 0) or 0)
+                if qty <= 0 or price <= 0:
+                    raise ValueError("qty and price must be positive.")
+                charges_detail = paper.fetch_charges(sym, side, qty, price)
+                charges_total = float(charges_detail.get("total") or 0.0)
+                st = build_state_payload()
+                holding = next((h for h in st["holdings"] if h["symbol"] == sym), None)
+                candles: list[dict[str, Any]] = []
+                try:
+                    candles = get_candles_cached(sym, "day")
+                except Exception:
+                    candles = []
+                result = coach.evaluate_pre_trade(
+                    symbol=sym,
+                    side=side,
+                    order_type=order_type,
+                    qty=qty,
+                    price=price,
+                    charges_total=charges_total,
+                    summary=st["summary"],
+                    holding=holding,
+                    candles=candles,
+                    market_status=st["market_status"],
+                    tag=str(body.get("tag", "") or ""),
+                    note=str(body.get("note", "") or ""),
+                    config=st["coach_config"],
+                )
+                self._send_json(200, result)
                 return
         except Exception as exc:
             self._send_json(400, {"error": str(exc)})

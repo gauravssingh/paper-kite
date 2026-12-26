@@ -16,11 +16,42 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 LEDGER_PATH = Path(os.environ.get("PAPER_LEDGER", Path(__file__).parent / "paper_ledger.json"))
 DEFAULT_CASH = 100_000.0
+
+_AUTH_ERROR_MARKERS = (
+    "incorrect `api_key`",
+    "access_token",
+    "token is invalid",
+    "tokenexception",
+    "invalid token",
+    "session expired",
+    "not logged in",
+    "not authenticated",
+    "unauthorized",
+    "kite auth login",
+    "please login",
+    "expired",
+    "401",
+    "403",
+)
+
+
+class KiteCLIError(RuntimeError):
+    """Raised when a read-only `kite` CLI invocation fails."""
+
+
+class KiteAuthError(KiteCLIError):
+    """Raised when the local `kite` CLI session is missing or expired."""
+
+
+def is_kite_auth_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(marker in low for marker in _AUTH_ERROR_MARKERS)
 
 
 def normalize_symbol(symbol: str) -> str:
@@ -41,15 +72,18 @@ def run_kite_json(args: list[str]) -> Any:
     cmd = ["kite", *args, "--json"]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except FileNotFoundError:
-        sys.exit("error: `kite` CLI not found on PATH. Install it first.")
+    except FileNotFoundError as exc:
+        raise KiteCLIError("error: `kite` CLI not found on PATH. Install it first.") from exc
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip()
-        sys.exit(f"error: kite command failed ({' '.join(cmd)}): {msg}")
+        full = f"error: kite command failed ({' '.join(cmd)}): {msg}"
+        if is_kite_auth_error(msg):
+            raise KiteAuthError(full)
+        raise KiteCLIError(full)
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        sys.exit(f"error: could not parse kite JSON output: {exc}\n{proc.stdout}")
+        raise KiteCLIError(f"error: could not parse kite JSON output: {exc}\n{proc.stdout}") from exc
 
 
 def fetch_ltps(symbols: list[str]) -> dict[str, float]:
@@ -113,9 +147,26 @@ def load_ledger() -> dict[str, Any]:
 
 
 def save_ledger(ledger: dict[str, Any]) -> None:
+    """Atomically write the ledger JSON via temp file + fsync + os.replace."""
     LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with LEDGER_PATH.open("w", encoding="utf-8") as f:
-        json.dump(ledger, f, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(LEDGER_PATH.parent),
+        prefix=f".{LEDGER_PATH.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, LEDGER_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def fmt_inr(value: float) -> str:
@@ -403,7 +454,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except KiteCLIError as exc:
+        sys.exit(str(exc))
 
 
 if __name__ == "__main__":

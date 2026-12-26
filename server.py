@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Local web server for the Kite Paper Trading Dashboard.
+"""Self-hosted web server for the paper-kite Virtual Trading Dashboard.
 
-SAFETY: Reuses read-only `kite` CLI calls from `paper.py` plus `kite historical candles`.
-It NEVER calls any live order, GTT, alert, or mutual-fund write command.
+Supports pluggable market data (`auto`, `yahoo`, `demo`, or read-only `kite` CLI)
+and simple auth modes (`none`, `password`, or optional `oidc`).
+
+SAFETY: When using the `kite` provider, it ONLY invokes read-only `kite`
+subcommands (`market quote`, `market ltp`, `historical candles`, `margins charges`).
+It NEVER places real orders, GTTs, or alerts.
 """
 
 from __future__ import annotations
@@ -12,6 +16,8 @@ import html
 import json
 import mimetypes
 import os
+import signal
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,16 +25,36 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
-import oidc
+import auth
+import config
 import paper
+import providers
+
+config.load_all_env()
 
 ROOT = Path(__file__).parent
 WEB_DIR = ROOT / "web"
 HOST = os.environ.get("PAPER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PAPER_PORT", "8795"))
+AUTH_MODE = config.resolve_auth_mode()
+ALLOWED_HOSTS = {
+    h.strip().lower() for h in os.environ.get("PAPER_ALLOWED_HOSTS", "").split(",") if h.strip()
+}
 
-oidc.load_env_file()
-OIDC_SERVICE = oidc.OidcService(oidc.OidcConfig.from_env())
+PROVIDER = providers.create_provider()
+
+# Optional OIDC service — imported lazily so PyJWT isn't required for default installs.
+oidc = None
+OIDC_SERVICE = None
+if AUTH_MODE == "oidc":
+    import oidc as _oidc
+
+    oidc = _oidc
+    OIDC_SERVICE = oidc.OidcService(oidc.OidcConfig.from_env())
+
+PASSWORD_SERVICE = (
+    auth.PasswordAuthService(os.environ.get("PAPER_PASSWORD", "")) if AUTH_MODE == "password" else None
+)
 
 DEFAULT_WATCHLIST = [
     "NSE:NIFTYBEES",
@@ -51,10 +77,41 @@ INTERVAL_DAYS = {
 _lock = threading.Lock()
 _quote_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _candle_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
-_token_cache: dict[str, int] = {}
 
-QUOTE_TTL = 3.0
-CANDLE_TTL = 60.0
+QUOTE_TTL = 3.0 if PROVIDER.name == "kite" else 15.0
+CANDLE_TTL = 60.0 if PROVIDER.name == "kite" else 300.0
+
+
+def _sanitize_next(raw_next: str | None) -> str:
+    if not raw_next:
+        return "/"
+    candidate = str(raw_next).strip()
+    if not candidate or any(ch in candidate for ch in ("\r", "\n", "\x00")):
+        return "/"
+    if not candidate.startswith("/") or candidate.startswith("//") or candidate.startswith("/\\"):
+        return "/"
+    return candidate
+
+
+def _is_https_request(headers: Any) -> bool:
+    proto = str(headers.get("X-Forwarded-Proto", "")).split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _is_host_allowed(headers: Any) -> bool:
+    if not ALLOWED_HOSTS:
+        return True
+    host = str(headers.get("Host", "")).split(",")[0].strip().lower()
+    return host in ALLOWED_HOSTS or host.split(":")[0] in ALLOWED_HOSTS
+
+
+def _is_origin_allowed(headers: Any) -> bool:
+    origin = str(headers.get("Origin", "")).strip()
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    host = str(headers.get("Host", "")).split(",")[0].strip().lower()
+    return parsed.netloc.lower() == host or (bool(ALLOWED_HOSTS) and parsed.netloc.lower() in ALLOWED_HOSTS)
 
 
 def ensure_watchlist(ledger: dict[str, Any]) -> list[str]:
@@ -79,28 +136,12 @@ def get_quotes_cached(symbols: list[str]) -> dict[str, dict[str, Any]]:
         else:
             missing.append(s)
     if missing:
-        fetched = paper.fetch_quotes(missing)
+        fetched = PROVIDER.fetch_quotes(missing)
         for s, q in fetched.items():
             if isinstance(q, dict):
                 _quote_cache[s] = (now, q)
                 out[s] = q
-                tok = q.get("instrument_token")
-                if tok:
-                    _token_cache[s] = int(tok)
     return out
-
-
-def get_instrument_token(symbol: str) -> int:
-    norm = paper.normalize_symbol(symbol)
-    if norm in _token_cache:
-        return _token_cache[norm]
-    quotes = get_quotes_cached([norm])
-    q = quotes.get(norm)
-    if not q or not q.get("instrument_token"):
-        raise ValueError(f"Could not find instrument token for {norm}")
-    tok = int(q["instrument_token"])
-    _token_cache[norm] = tok
-    return tok
 
 
 def get_candles_cached(symbol: str, interval: str) -> list[dict[str, Any]]:
@@ -112,50 +153,7 @@ def get_candles_cached(symbol: str, interval: str) -> list[dict[str, Any]]:
     cached = _candle_cache.get(key)
     if cached and (now - cached[0]) < CANDLE_TTL:
         return cached[1]
-
-    token = get_instrument_token(norm)
-    end_dt = dt.datetime.now()
-    start_dt = end_dt - dt.timedelta(days=INTERVAL_DAYS[interval])
-    raw = paper.run_kite_json(
-        [
-            "historical",
-            "candles",
-            "--instrument-token",
-            str(token),
-            "--interval",
-            interval,
-            "--from",
-            start_dt.strftime("%Y-%m-%d 09:00:00"),
-            "--to",
-            end_dt.strftime("%Y-%m-%d 16:00:00"),
-        ]
-    )
-    candles_raw = raw.get("candles", []) if isinstance(raw, dict) else []
-    parsed: list[dict[str, Any]] = []
-    seen_times: set[Any] = set()
-    for row in candles_raw:
-        if len(row) < 6:
-            continue
-        ts_str, o, h, l, c, vol = row[:6]
-        if interval == "day":
-            t_val: Any = str(ts_str)[:10]
-        else:
-            parsed_dt = dt.datetime.strptime(str(ts_str), "%Y-%m-%dT%H:%M:%S%z")
-            t_val = int(parsed_dt.timestamp())
-        if t_val in seen_times:
-            continue
-        seen_times.add(t_val)
-        parsed.append(
-            {
-                "time": t_val,
-                "open": float(o),
-                "high": float(h),
-                "low": float(l),
-                "close": float(c),
-                "volume": float(vol),
-            }
-        )
-    parsed.sort(key=lambda x: x["time"])
+    parsed = PROVIDER.fetch_candles(norm, interval)
     _candle_cache[key] = (now, parsed)
     return parsed
 
@@ -235,6 +233,8 @@ def build_state_payload() -> dict[str, Any]:
 
     return {
         "mode": "PAPER_TRADING",
+        "auth_mode": AUTH_MODE,
+        "provider": PROVIDER.info(),
         "ledger_path": str(paper.LEDGER_PATH),
         "summary": {
             "starting_cash": round(starting_cash, 2),
@@ -277,11 +277,11 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         quotes = get_quotes_cached([sym])
         q = quotes.get(sym)
         if not q or not q.get("last_price"):
-            raise ValueError(f"Could not fetch live LTP for {sym}.")
+            raise ValueError(f"Could not fetch price for {sym}.")
         price = float(q["last_price"])
-        price_source = "kite_ltp"
+        price_source = f"{PROVIDER.name}_ltp"
 
-    charges_detail = paper.fetch_charges(sym, side, qty, price)
+    charges_detail = PROVIDER.fetch_charges(sym, side, qty, price)
     charges = round(float(charges_detail.get("total", 0.0)), 2)
     gross = round(price * qty, 2)
 
@@ -339,6 +339,27 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     return {"trade": trade, "charges_detail": charges_detail}
 
 
+def _validate_backup_ledger(obj: Any) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise ValueError("Backup file must be a JSON object.")
+    required = ("starting_cash", "cash", "holdings", "trades")
+    for key in required:
+        if key not in obj:
+            raise ValueError(f"Invalid backup: missing required field '{key}'.")
+    starting_cash = float(obj["starting_cash"])
+    cash = float(obj["cash"])
+    if starting_cash <= 0 or cash < 0:
+        raise ValueError("Invalid backup: cash values out of range.")
+    if not isinstance(obj["holdings"], dict) or not isinstance(obj["trades"], list):
+        raise ValueError("Invalid backup: holdings must be an object and trades must be a list.")
+    restored = dict(obj)
+    restored["starting_cash"] = round(starting_cash, 2)
+    restored["cash"] = round(cash, 2)
+    restored["realized_pnl"] = round(float(obj.get("realized_pnl", 0.0)), 2)
+    restored["total_charges"] = round(float(obj.get("total_charges", 0.0)), 2)
+    return restored
+
+
 def _render_auth_page(title: str, body_html: str) -> bytes:
     doc = f"""<!doctype html>
 <html lang="en" data-theme="dark">
@@ -361,6 +382,11 @@ def _render_auth_page(title: str, body_html: str) -> bytes:
     }}
     .brand {{ font-size: 20px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 6px; }}
     .sub {{ font-size: 13px; color: #94a3b8; margin-bottom: 20px; line-height: 1.5; }}
+    label {{ display: block; font-size: 12px; color: #94a3b8; margin-bottom: 6px; }}
+    input[type="password"] {{
+      width: 100%; padding: 10px 12px; border-radius: 8px; margin-bottom: 14px;
+      background: #0b0f17; border: 1px solid #2c3852; color: #f8fafc; font-size: 14px;
+    }}
     .btn {{
       display: block; width: 100%; text-align: center; text-decoration: none;
       padding: 11px 16px; border-radius: 8px; border: none; cursor: pointer;
@@ -389,12 +415,21 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send_json(self, code: int, obj: Any, *, cookies: list[str] | None = None) -> None:
+    def _send_json(
+        self,
+        code: int,
+        obj: Any,
+        *,
+        cookies: list[str] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(obj).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         for c in cookies or ():
             self.send_header("Set-Cookie", c)
         self.end_headers()
@@ -420,23 +455,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _cookies(self) -> dict[str, str]:
-        return oidc.parse_cookies(self.headers.get("Cookie"))
+        return auth.parse_cookies(self.headers.get("Cookie"))
 
     def _current_session(self) -> dict[str, Any] | None:
-        return OIDC_SERVICE.verify_session_cookie(self._cookies().get(oidc.OIDC_SESSION_COOKIE))
+        if AUTH_MODE == "password" and PASSWORD_SERVICE:
+            return PASSWORD_SERVICE.verify_session_cookie(self._cookies().get(auth.SESSION_COOKIE))
+        if AUTH_MODE == "oidc" and OIDC_SERVICE and oidc:
+            return OIDC_SERVICE.verify_session_cookie(self._cookies().get(oidc.OIDC_SESSION_COOKIE))
+        return None
 
     def _is_secure(self) -> bool:
-        return OIDC_SERVICE.is_https_request(self.headers)
+        if AUTH_MODE == "oidc" and OIDC_SERVICE:
+            return OIDC_SERVICE.is_https_request(self.headers)
+        return _is_https_request(self.headers)
 
     def _clear_auth_cookies(self) -> list[str]:
         sec = self._is_secure()
-        return [
-            oidc.format_set_cookie(oidc.OIDC_SESSION_COOKIE, "", max_age=0, secure=sec),
-            oidc.format_set_cookie(oidc.OIDC_TRANSACTION_COOKIE, "", max_age=0, secure=sec),
-        ]
+        if AUTH_MODE == "password":
+            return [auth.format_cookie(auth.SESSION_COOKIE, "", max_age=0, secure=sec)]
+        if AUTH_MODE == "oidc" and oidc:
+            return [
+                oidc.format_set_cookie(oidc.OIDC_SESSION_COOKIE, "", max_age=0, secure=sec),
+                oidc.format_set_cookie(oidc.OIDC_TRANSACTION_COOKIE, "", max_age=0, secure=sec),
+            ]
+        return []
 
     def _check_oidc_ready(self) -> bool:
-        if not OIDC_SERVICE.config.enabled:
+        if AUTH_MODE != "oidc" or not OIDC_SERVICE or not oidc:
             return True
         try:
             OIDC_SERVICE.config.validate()
@@ -446,6 +491,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
 
     def _handle_logout(self) -> None:
+        if AUTH_MODE == "none":
+            self._redirect("/", code=302)
+            return
+        if AUTH_MODE == "password":
+            self._redirect("/login", code=302, cookies=self._clear_auth_cookies())
+            return
         session = self._current_session()
         id_token_hint = str(session.get("id_token", "") or "") if session else ""
         logout_url = OIDC_SERVICE.build_logout_url(
@@ -453,13 +504,14 @@ class Handler(BaseHTTPRequestHandler):
             id_token_hint=id_token_hint or None,
             target_path="/login",
         )
-        target = logout_url or "/login"
-        self._redirect(target, code=302, cookies=self._clear_auth_cookies())
+        self._redirect(logout_url or "/login", code=302, cookies=self._clear_auth_cookies())
 
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
+        if length > 5 * 1024 * 1024:
+            raise ValueError("Request body too large (max 5 MB).")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
@@ -470,10 +522,63 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # Always keep /healthz public
             if path == "/healthz":
-                self._send_json(200, {"ok": True, "app": "paper-kite", "mode": "PAPER_TRADING"})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "app": "paper-kite",
+                        "mode": "PAPER_TRADING",
+                        "provider": PROVIDER.name,
+                        "auth_mode": AUTH_MODE,
+                    },
+                )
                 return
 
-            if OIDC_SERVICE.config.enabled:
+            if not _is_host_allowed(self.headers):
+                self._send_json(403, {"error": "Host not allowed"})
+                return
+
+            # Logout works in every auth mode (never 404s)
+            if path == "/auth/logout":
+                self._handle_logout()
+                return
+
+            # --- Password auth routes ---
+            if AUTH_MODE == "password":
+                if not PASSWORD_SERVICE or not PASSWORD_SERVICE.configured:
+                    self._send_json(503, {"error": "PAPER_AUTH_MODE=password requires PAPER_PASSWORD to be set."})
+                    return
+                if path == "/login":
+                    safe_next = _sanitize_next(qs.get("next", ["/"])[0])
+                    if self._current_session():
+                        self._redirect(safe_next, code=302)
+                        return
+                    err = qs.get("error", [""])[0].strip()
+                    err_html = f'<div class="err">{html.escape(err)}</div>' if err else ""
+                    body = _render_auth_page(
+                        "Sign in",
+                        f'<div class="sub">Enter your self-hosted dashboard password to continue.</div>'
+                        f"{err_html}"
+                        f'<form method="POST" action="/auth/password?next={quote(safe_next, safe="")}">'
+                        f'<label for="pw">Password</label>'
+                        f'<input id="pw" name="password" type="password" autocomplete="current-password" autofocus required />'
+                        f'<button class="btn" type="submit">Sign in</button>'
+                        f"</form>"
+                        f'<div class="meta">Self-hosted · {html.escape(PROVIDER.label)}</div>',
+                    )
+                    self._send_html(200, body)
+                    return
+
+                if path != "/styles.css" and not self._current_session():
+                    if path.startswith("/api/"):
+                        self._send_json(401, {"error": "Authentication required"})
+                    else:
+                        next_target = self.path if self.path.startswith("/") else "/"
+                        self._redirect(f"/login?next={quote(_sanitize_next(next_target), safe='')}", code=302)
+                    return
+
+            # --- Optional OIDC auth routes ---
+            elif AUTH_MODE == "oidc" and OIDC_SERVICE and oidc:
                 if not OIDC_SERVICE.is_host_allowed(self.headers):
                     self._send_json(403, {"error": "Host not allowed"})
                     return
@@ -488,14 +593,14 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     err = qs.get("error", [""])[0].strip()
                     err_html = f'<div class="err">{html.escape(err)}</div>' if err else ""
-                    provider = html.escape(OIDC_SERVICE.config.provider_name)
+                    provider_name = html.escape(OIDC_SERVICE.config.provider_name)
                     login_href = f"/auth/login?next={quote(safe_next, safe='')}"
                     body = _render_auth_page(
                         "Sign in",
-                        f'<div class="sub">Local paper-trading terminal. Sign in with passkey SSO to continue.</div>'
-                        f'{err_html}'
-                        f'<a class="btn" href="{html.escape(login_href)}">Sign in with {provider}</a>'
-                        f'<div class="meta">Loopback / LAN only · Read-only Kite data</div>',
+                        f'<div class="sub">Local paper-trading terminal. Sign in with SSO to continue.</div>'
+                        f"{err_html}"
+                        f'<a class="btn" href="{html.escape(login_href)}">Sign in with {provider_name}</a>'
+                        f'<div class="meta">Self-hosted · {html.escape(PROVIDER.label)}</div>',
                     )
                     self._send_html(200, body)
                     return
@@ -515,7 +620,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/auth/oidc/callback":
                     if "error" in qs:
                         desc = qs.get("error_description", qs["error"])[0]
-                        self._redirect(f"/login?error={quote(str(desc), safe='')}", code=302, cookies=self._clear_auth_cookies())
+                        self._redirect(
+                            f"/login?error={quote(str(desc), safe='')}",
+                            code=302,
+                            cookies=self._clear_auth_cookies(),
+                        )
                         return
                     code = qs.get("code", [""])[0]
                     returned_state = qs.get("state", [""])[0]
@@ -553,11 +662,6 @@ class Handler(BaseHTTPRequestHandler):
                     self._redirect(next_url, code=302, cookies=cookies)
                     return
 
-                if path == "/auth/logout":
-                    self._handle_logout()
-                    return
-
-                # Public static CSS for styling; everything else requires a session.
                 if path != "/styles.css" and not self._current_session():
                     if path.startswith("/api/"):
                         self._send_json(401, {"error": "Authentication required"})
@@ -573,12 +677,28 @@ class Handler(BaseHTTPRequestHandler):
                         200,
                         {
                             "authenticated": False,
-                            "oidc_enabled": OIDC_SERVICE.config.enabled,
-                            "provider": OIDC_SERVICE.config.provider_name,
-                            "name": "Local User",
+                            "auth_mode": AUTH_MODE,
+                            "oidc_enabled": AUTH_MODE == "oidc",
+                            "provider": PROVIDER.label,
+                            "name": "Local Trader",
                             "email": "",
                             "groups": [],
                             "exp": None,
+                        },
+                    )
+                    return
+                if AUTH_MODE == "password":
+                    self._send_json(
+                        200,
+                        {
+                            "authenticated": True,
+                            "auth_mode": "password",
+                            "oidc_enabled": False,
+                            "provider": "Password Login",
+                            "name": str(session.get("name") or "Trader"),
+                            "email": "",
+                            "groups": [],
+                            "exp": session.get("exp"),
                         },
                     )
                     return
@@ -586,8 +706,9 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                     {
                         "authenticated": True,
-                        "oidc_enabled": OIDC_SERVICE.config.enabled,
-                        "provider": OIDC_SERVICE.config.provider_name,
+                        "auth_mode": "oidc",
+                        "oidc_enabled": True,
+                        "provider": OIDC_SERVICE.config.provider_name if OIDC_SERVICE else "OIDC",
                         "name": str(session.get("name") or session.get("email") or "User"),
                         "email": str(session.get("email") or ""),
                         "groups": list(session.get("groups") or []),
@@ -610,6 +731,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     {"symbol": paper.normalize_symbol(sym), "interval": interval, "candles": candles},
+                )
+                return
+            if path == "/api/backup":
+                with _lock:
+                    ledger = paper.load_ledger()
+                self._send_json(
+                    200,
+                    ledger,
+                    extra_headers={"Content-Disposition": 'attachment; filename="paper-kite-backup.json"'},
                 )
                 return
         except Exception as exc:
@@ -638,18 +768,49 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        qs = parse_qs(parsed.query)
         try:
-            if OIDC_SERVICE.config.enabled:
-                if not OIDC_SERVICE.is_host_allowed(self.headers):
-                    self._send_json(403, {"error": "Host not allowed"})
+            if not _is_host_allowed(self.headers):
+                self._send_json(403, {"error": "Host not allowed"})
+                return
+            if not _is_origin_allowed(self.headers):
+                self._send_json(403, {"error": "Origin not allowed"})
+                return
+
+            if path == "/auth/logout":
+                self._handle_logout()
+                return
+
+            # Password login form submission
+            if AUTH_MODE == "password" and path == "/auth/password":
+                if not PASSWORD_SERVICE or not PASSWORD_SERVICE.configured:
+                    self._send_json(503, {"error": "Password auth is not configured."})
                     return
+                safe_next = _sanitize_next(qs.get("next", ["/"])[0])
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw = self.rfile.read(min(length, 4096)).decode("utf-8", errors="replace")
+                form = parse_qs(raw)
+                candidate = form.get("password", [""])[0]
+                if not PASSWORD_SERVICE.verify_password(candidate):
+                    self._redirect(
+                        f"/login?next={quote(safe_next, safe='')}&error={quote('Incorrect password.', safe='')}",
+                        code=302,
+                    )
+                    return
+                token, ttl = PASSWORD_SERVICE.create_session_cookie("Trader")
+                cookie = auth.format_cookie(auth.SESSION_COOKIE, token, max_age=ttl, secure=self._is_secure())
+                self._redirect(safe_next, code=302, cookies=[cookie])
+                return
+
+            if AUTH_MODE == "password":
+                if not self._current_session():
+                    self._send_json(401, {"error": "Authentication required"})
+                    return
+            elif AUTH_MODE == "oidc" and OIDC_SERVICE:
                 if not OIDC_SERVICE.is_origin_allowed(self.headers):
                     self._send_json(403, {"error": "Origin not allowed"})
                     return
                 if not self._check_oidc_ready():
-                    return
-                if path == "/auth/logout":
-                    self._handle_logout()
                     return
                 if not self._current_session():
                     self._send_json(401, {"error": "Authentication required"})
@@ -663,7 +824,7 @@ class Handler(BaseHTTPRequestHandler):
                 price = float(body.get("price", 0))
                 if qty <= 0 or price <= 0:
                     raise ValueError("qty and price must be positive.")
-                detail = paper.fetch_charges(sym, side, qty, price)
+                detail = PROVIDER.fetch_charges(sym, side, qty, price)
                 self._send_json(200, {"charges": detail})
                 return
             if path == "/api/order":
@@ -676,7 +837,7 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "add":
                     quotes = get_quotes_cached([sym])
                     if sym not in quotes:
-                        raise ValueError(f"Symbol {sym} not found on Kite.")
+                        raise ValueError(f"Symbol {sym} not found via {PROVIDER.label}.")
                     with _lock:
                         ledger = paper.load_ledger()
                         wl = ensure_watchlist(ledger)
@@ -705,6 +866,12 @@ class Handler(BaseHTTPRequestHandler):
                     paper.save_ledger(fresh)
                 self._send_json(200, {"ok": True, "cash": round(cash, 2)})
                 return
+            if path == "/api/backup/restore":
+                restored = _validate_backup_ledger(body)
+                with _lock:
+                    paper.save_ledger(restored)
+                self._send_json(200, {"ok": True, "trades": len(restored.get("trades", []))})
+                return
         except Exception as exc:
             self._send_json(400, {"error": str(exc)})
             return
@@ -712,13 +879,26 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    if HOST in ("0.0.0.0", "::") and AUTH_MODE == "none":
+        print(
+            "WARNING: Listening on all interfaces with PAPER_AUTH_MODE=none. "
+            "Set PAPER_AUTH_MODE=password and PAPER_PASSWORD for LAN/cloud hosting.",
+            file=sys.stderr,
+        )
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Kite Paper Trading UI running at http://{HOST}:{PORT}")
-    print(f"Ledger: {paper.LEDGER_PATH} (read-only Kite CLI data — no live orders)")
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        print("\nShutting down cleanly...")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    print(f"paper-kite running at http://{HOST}:{PORT}")
+    print(f"Data source: {PROVIDER.label} | Auth: {AUTH_MODE} | Ledger: {paper.LEDGER_PATH}")
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down.")
+    finally:
         server.server_close()
 
 

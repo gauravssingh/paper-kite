@@ -132,6 +132,12 @@ function renderTopMetrics() {
   const wins = sells.filter((t) => Number(t.realized_pnl) > 0).length;
 
   // Compact topbar metrics
+  const pBadge = $("provider-badge");
+  const prov = state.data.provider;
+  if (pBadge && prov) {
+    pBadge.textContent = prov.label || prov.name || "Data";
+    pBadge.className = `badge-provider ${prov.delayed ? "delayed" : "live"}`;
+  }
   $("m-equity").textContent = fmtINR(s.total_equity);
   $("m-cash").textContent = fmtINR(s.cash);
   const u = $("m-unrealized");
@@ -547,14 +553,25 @@ async function fetchProfile() {
     const res = await fetch("/api/me");
     if (!res.ok) return;
     const me = await res.json();
-    const displayName = me.name || me.email || "User";
-    const initials = initialsFrom(me.name, me.email);
+    const authMode = me.auth_mode || (me.oidc_enabled ? "oidc" : "none");
+    const displayName = me.name || me.email || "Local Trader";
+    const initials = initialsFrom(displayName, me.email);
     $("profile-initials").textContent = initials;
     $("pm-initials").textContent = initials;
     $("profile-label").textContent = displayName.split(" ")[0];
     $("pm-name").textContent = displayName;
-    $("pm-email").textContent = me.email || "Local session";
-    $("pm-provider").textContent = me.provider || "Pocket ID";
+    $("pm-email").textContent = me.email || (authMode === "none" ? "Local session (no login)" : "Password session");
+    $("pm-provider").textContent = me.provider || "—";
+
+    const pmMeta = $("pm-meta");
+    const pmGroupsRow = $("pm-row-groups");
+    const pmExpRow = $("pm-row-exp");
+    const pmActions = $("pm-actions");
+    if (pmMeta) pmMeta.classList.toggle("hidden", authMode === "none");
+    if (pmGroupsRow) pmGroupsRow.classList.toggle("hidden", authMode !== "oidc");
+    if (pmExpRow) pmExpRow.classList.toggle("hidden", authMode === "none");
+    if (pmActions) pmActions.classList.toggle("hidden", authMode === "none");
+
     const groupsEl = $("pm-groups");
     groupsEl.innerHTML = "";
     const groups = Array.isArray(me.groups) ? me.groups : [];
@@ -688,6 +705,34 @@ $("btn-reset").addEventListener("click", async () => {
   showToast(`Paper account reset to ${fmtINR(data.cash)}`, true);
   await fetchState();
 });
+
+const restoreInput = $("restore-file");
+if (restoreInput) {
+  restoreInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      if (!confirm(`Restore ledger from "${file.name}"? This replaces your current paper portfolio.`)) {
+        return;
+      }
+      const res = await fetch("/api/backup/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(json),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Restore failed");
+      showToast(`Backup restored (${data.trades} trades)`, true);
+      await fetchState();
+    } catch (err) {
+      showToast(err.message || "Invalid backup JSON", false);
+    } finally {
+      restoreInput.value = "";
+    }
+  });
+}
 
 // Boot
 (async function boot() {

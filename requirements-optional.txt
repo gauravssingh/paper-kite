@@ -1,0 +1,5 @@
+# Optional features — install only if you need OIDC/Pocket ID SSO, MCP, or tests.
+#   pip install -r requirements-optional.txt
+PyJWT[crypto]>=2.8
+mcp>=2.0
+pytest>=8.0

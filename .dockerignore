@@ -1,0 +1,12 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+data
+paper_ledger.json
+.env
+*.env
+docs
+tests
+HANDOFF.md

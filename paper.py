@@ -16,18 +16,19 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
-LEDGER_PATH = Path(os.environ.get("PAPER_LEDGER", Path(__file__).parent / "paper_ledger.json"))
+import config
+
+config.load_all_env()
+LEDGER_PATH = config.resolve_ledger_path()
 DEFAULT_CASH = 100_000.0
 
 
 def normalize_symbol(symbol: str) -> str:
-    s = symbol.strip().upper()
-    if ":" not in s:
-        return f"NSE:{s}"
-    return s
+    return config.validate_symbol(symbol)
 
 
 def split_symbol(symbol: str) -> tuple[str, str]:
@@ -113,9 +114,26 @@ def load_ledger() -> dict[str, Any]:
 
 
 def save_ledger(ledger: dict[str, Any]) -> None:
+    """Atomically write the ledger JSON via temp file + fsync + os.replace."""
     LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with LEDGER_PATH.open("w", encoding="utf-8") as f:
-        json.dump(ledger, f, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(LEDGER_PATH.parent),
+        prefix=f".{LEDGER_PATH.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, LEDGER_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def fmt_inr(value: float) -> str:

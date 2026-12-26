@@ -19,7 +19,8 @@
         <path d="M8 18l4 4 10-10-4-4z" fill="#3b82f6" opacity="0.85"/>
       </svg>
       <span class="brand-name">paper-kite</span>
-      <span class="badge-paper"><span class="badge-full">SIMULATION · READ-ONLY DATA</span><span class="badge-short">PAPER</span></span>
+      <span class="badge-paper"><span class="badge-full">SIMULATION · PAPER TRADING</span><span class="badge-short">PAPER</span></span>
+      <span class="badge-provider" id="provider-badge" title="Active market data source">—</span>
     </div>
 
     <div class="top-metrics" id="top-metrics">
@@ -60,17 +61,17 @@
               <div class="pm-email muted" id="pm-email">—</div>
             </div>
           </div>
-          <div class="pm-meta">
-            <div class="pm-row"><span>Provider</span><span id="pm-provider">Pocket ID</span></div>
-            <div class="pm-row"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
-            <div class="pm-row"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
+          <div class="pm-meta" id="pm-meta">
+            <div class="pm-row" id="pm-row-provider"><span>Provider</span><span id="pm-provider">—</span></div>
+            <div class="pm-row" id="pm-row-groups"><span>Groups</span><span id="pm-groups" class="pm-chips">—</span></div>
+            <div class="pm-row" id="pm-row-exp"><span>Session ends</span><span id="pm-exp" class="mono">—</span></div>
           </div>
           <div class="pm-prefs">
             <button type="button" class="pm-item" id="pm-hints"><span>💡 Hints</span><span class="pm-state" id="pm-hints-state">On</span></button>
             <button type="button" class="pm-item" id="pm-guide"><span>? Beginner Guide</span><span class="pm-state">Open</span></button>
             <button type="button" class="pm-item" id="pm-theme"><span id="pm-theme-label">☀ Light Mode</span><span class="pm-state" id="pm-theme-state">Dark</span></button>
           </div>
-          <div class="pm-actions">
+          <div class="pm-actions" id="pm-actions">
             <a class="pm-logout" href="/auth/logout" role="menuitem">Sign out</a>
           </div>
         </div>
@@ -250,6 +251,14 @@
             <div class="breakdown-title">Portfolio Allocation Breakdown</div>
             <div id="breakdown-list" class="breakdown-list"></div>
           </div>
+          <div class="backup-box">
+            <span class="backup-label">Portfolio Backup</span>
+            <a class="btn-ghost" href="/api/backup" download="paper-kite-backup.json">↓ Export JSON</a>
+            <label class="btn-ghost" style="cursor:pointer;">
+              ↑ Restore JSON
+              <input type="file" id="restore-file" accept="application/json,.json" hidden />
+            </label>
+          </div>
           <div class="reset-box">
             <label>Reset virtual account to ₹</label>
             <input type="number" id="reset-cash" value="100000" min="1000" step="1000" />
@@ -326,11 +335,10 @@
       <div class="modal-body">
         <div class="guide-banner">
           <div>
-            <div class="guide-banner-title">● Data Source: Real Zerodha Kite (Read-Only)</div>
+            <div class="guide-banner-title">● Zero-Risk Simulation · Pluggable Data Sources</div>
             <div class="guide-banner-sub">
-              Prices, charts, circuit limits, and charges come directly from your logged-in <code>kite</code> CLI session:
-              <code>kite market quote</code> (LTP/OHLC), <code>kite historical candles</code> (charts), and
-              <code>kite margins charges</code> (STT, stamp duty, GST, exchange/SEBI fees).
+              <code>paper-kite</code> runs out of the box with <strong>Delayed Yahoo Finance</strong> NSE/BSE data (no API key or login needed) or offline <strong>Demo Mode</strong>.
+              Power users can optionally switch to <code>PAPER_DATA_PROVIDER=kite</code> for live read-only Zerodha <code>kite</code> CLI quotes.
               <strong>No real orders, GTTs, or alerts are ever placed.</strong>
             </div>
             <div class="guide-banner-sub" style="margin-top:6px;">

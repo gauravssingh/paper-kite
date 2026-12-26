@@ -227,7 +227,7 @@ def get_portfolio_snapshot_metrics(concentration_threshold_pct: float = 25.0) ->
     with _lock:
         ledger = _load_ledger()
         trades = list(ledger.get("trades", []))
-        snapshots: list[dict[str, Any]] = list(ledger.get("equity_snapshots", []))
+        snapshots: list[dict[str, Any]] = list(ledger.get("snapshots") or ledger.get("equity_snapshots") or [])
         updated = False
         if snapshots and snapshots[-1].get("date") == today:
             if abs(float(snapshots[-1].get("equity", 0.0)) - total_equity) >= 0.01:
@@ -249,7 +249,7 @@ def get_portfolio_snapshot_metrics(concentration_threshold_pct: float = 25.0) ->
             )
             updated = True
         if updated:
-            ledger["equity_snapshots"] = snapshots[-365:]
+            ledger["snapshots"] = snapshots[-365:]
             _save_ledger(ledger)
 
     # Concentration & diversification (weights across total equity)

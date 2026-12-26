@@ -1179,7 +1179,7 @@ def build_settings_status() -> dict[str, Any]:
             "holding_count": len(ledger.get("holdings", {}) or {}),
             "trade_count": len(ledger.get("trades", []) or []),
             "watchlist_count": len(ledger.get("watchlist", []) or []),
-            "snapshot_count": len(ledger.get("equity_snapshots", []) or []),
+            "snapshot_count": len((ledger.get("snapshots") or ledger.get("equity_snapshots") or [])),
             "kite_cli_path": kite_path,
             "kite_cli_available": kite_ok,
         },

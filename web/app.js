@@ -1779,9 +1779,11 @@ async function refreshActionModalEstimate() {
 
 function closeActionConfirmModal() {
   pendingConfirmedAction = null;
-  $("action-confirm-modal")?.classList.add("hidden");
+  const modal = $("action-confirm-modal");
+  modal?.classList.add("hidden");
   const t = $("acm-toast");
   if (t) { t.classList.add("hidden"); t.textContent = ""; }
+  restoreModalFocus(modal);
 }
 
 function openActionConfirmModal(action) {
@@ -1819,6 +1821,7 @@ function openActionConfirmModal(action) {
   const t = $("acm-toast");
   if (t) { t.classList.add("hidden"); t.textContent = ""; }
   modal.classList.remove("hidden");
+  activateModalFocus(modal);
   refreshActionModalEstimate();
 }
 
@@ -2594,9 +2597,58 @@ document.addEventListener("click", (e) => {
   }
 });
 
+const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const _modalFocusStack = new WeakMap();
+
+function activateModalFocus(container) {
+  if (!container) return;
+  _modalFocusStack.set(container, document.activeElement);
+  requestAnimationFrame(() => {
+    const first = container.querySelector(FOCUSABLE_SEL);
+    if (first && typeof first.focus === "function") first.focus();
+  });
+}
+
+function restoreModalFocus(container) {
+  if (!container) return;
+  const prev = _modalFocusStack.get(container);
+  _modalFocusStack.delete(container);
+  if (prev && typeof prev.focus === "function") {
+    try { prev.focus(); } catch {}
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const activeModal = [
+    $("action-confirm-modal"),
+    $("welcome-modal"),
+    $("guide-modal"),
+    $("coach-drawer"),
+  ].find((el) => el && !el.classList.contains("hidden"));
+  if (!activeModal) return;
+  const items = Array.from(activeModal.querySelectorAll(FOCUSABLE_SEL)).filter((el) => el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+});
+
 const guideModal = $("guide-modal");
-$("btn-guide").addEventListener("click", () => guideModal.classList.remove("hidden"));
-$("guide-close").addEventListener("click", () => guideModal.classList.add("hidden"));
+$("btn-guide").addEventListener("click", () => {
+  guideModal.classList.remove("hidden");
+  activateModalFocus(guideModal);
+});
+$("guide-close").addEventListener("click", () => {
+  guideModal.classList.add("hidden");
+  restoreModalFocus(guideModal);
+});
 
 function closeProfileMenu() {
   profileMenu.classList.add("hidden");
@@ -3422,6 +3474,7 @@ function openWizard() {
   renderWizChips();
   setWizStep(1);
   wizModal.classList.remove("hidden");
+  activateModalFocus(wizModal);
 }
 
 function maybeShowWelcome() {
@@ -3435,7 +3488,10 @@ function maybeShowWelcome() {
 
 function closeWizard() {
   try { localStorage.setItem("paper_kite_onboarded", "1"); } catch {}
-  if (wizModal) wizModal.classList.add("hidden");
+  if (wizModal) {
+    wizModal.classList.add("hidden");
+    restoreModalFocus(wizModal);
+  }
 }
 
 function showWizError(msg) {

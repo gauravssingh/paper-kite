@@ -27,10 +27,11 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=31" />
-  <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=32" />
+  <script src="/utils.js?v=1"></script>
+  <script src="/vendor/lightweight-charts-5.4.0.standalone.production.js"></script>
+  <script src="/vendor/marked-12.0.2.min.js"></script>
+  <script src="/vendor/dompurify-3.2.4.min.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -45,25 +46,6 @@
       <span class="market-pill closed" id="market-pill" title="NSE/BSE IST market hours">
         <i class="mp-dot"></i><span id="market-pill-text">CLOSED</span>
       </span>
-    </div>
-
-    <div class="top-metrics" id="top-metrics">
-      <div class="metric">
-        <span class="label">Total Equity</span>
-        <span class="value mono" id="m-equity">₹1,00,000.00</span>
-      </div>
-      <div class="metric">
-        <span class="label">Available Cash</span>
-        <span class="value mono" id="m-cash">₹1,00,000.00</span>
-      </div>
-      <div class="metric">
-        <span class="label">Unrealized P&amp;L</span>
-        <span class="value mono" id="m-unrealized">₹0.00</span>
-      </div>
-      <div class="metric">
-        <span class="label">Realized P&amp;L</span>
-        <span class="value mono" id="m-realized">₹0.00</span>
-      </div>
     </div>
 
     <div class="top-actions">
@@ -135,8 +117,8 @@
       </div>
       <div class="wl-search-wrap" id="wl-search-wrap">
         <form class="add-symbol-form" id="add-symbol-form">
-          <input type="text" id="symbol-input" placeholder="Search or add (e.g. SILVER, SBIN)" autocomplete="off" />
-          <button type="submit" class="btn-sm" title="Add symbol">+</button>
+          <input type="text" id="symbol-input" placeholder="Search or add (e.g. SILVER, SBIN)" autocomplete="off" aria-label="Search or add symbol" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="wl-search-results" />
+          <button type="submit" class="btn-sm" title="Add symbol" aria-label="Add symbol to watchlist">+</button>
         </form>
         <div class="wl-search-results hidden" id="wl-search-results" role="listbox" aria-label="Matching instruments"></div>
         <div class="wl-msg hidden" id="wl-msg" role="status"></div>
@@ -220,7 +202,14 @@
           <button type="button" class="ind-chip active" data-ind="markers" title="Show your BUY/SELL fills on chart">Fills</button>
           <button type="button" class="ind-chip ind-chip-coach" id="btn-explain-chart" title="Explain this chart in plain English">Explain</button>
         </div>
-        <div id="chart-container" class="chart-container"></div>
+        <div class="chart-stage">
+          <div id="chart-container" class="chart-container"></div>
+          <div id="chart-state-overlay" class="chart-state-overlay hidden" role="status" aria-live="polite">
+            <div class="chart-state-msg" id="chart-state-msg">Loading chart…</div>
+            <button type="button" class="btn-ghost hidden" id="chart-retry-btn">Retry chart</button>
+          </div>
+          <div id="chart-stale-badge" class="chart-stale-badge hidden" role="status"></div>
+        </div>
         <div id="rsi-wrap" class="rsi-wrap hidden">
           <div class="rsi-label mono">RSI (14) <b id="rsi-val">—</b> <span class="muted" style="font-weight:500;">· shown in synced lower pane</span></div>
         </div>
@@ -232,12 +221,12 @@
       </div>
 
       <div class="panel bottom-panel">
-        <div class="tabs">
-          <button class="tab active" data-tab="holdings">Holdings (<span id="h-count">0</span>)</button>
-          <button class="tab" data-tab="pending">Pending (<span id="p-count">0</span>)</button>
-          <button class="tab" data-tab="history">Trade History (<span id="t-count">0</span>)</button>
-          <button class="tab" data-tab="account">Account</button>
-          <button class="tab tab-coach" data-tab="explain">Explain</button>
+        <div class="tabs" role="tablist" aria-label="Portfolio sections">
+          <button type="button" class="tab active" id="tab-btn-holdings" data-tab="holdings" role="tab" aria-selected="true" aria-controls="tab-holdings" tabindex="0">Holdings (<span id="h-count">0</span>)</button>
+          <button type="button" class="tab" id="tab-btn-pending" data-tab="pending" role="tab" aria-selected="false" aria-controls="tab-pending" tabindex="-1">Pending (<span id="p-count">0</span>)</button>
+          <button type="button" class="tab" id="tab-btn-history" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-history" tabindex="-1">Trade History (<span id="t-count">0</span>)</button>
+          <button type="button" class="tab" id="tab-btn-account" data-tab="account" role="tab" aria-selected="false" aria-controls="tab-account" tabindex="-1">Account</button>
+          <button type="button" class="tab tab-coach" id="tab-btn-explain" data-tab="explain" role="tab" aria-selected="false" aria-controls="tab-explain" tabindex="-1">Explain</button>
         </div>
 
         <div class="tab-body hidden" id="tab-explain" aria-live="polite">
@@ -286,6 +275,7 @@
             <div class="hint hint-inline" style="margin:0;flex:1;"><b>Weight</b> shows how concentrated each position is. Unrealized P&amp;L is "paper" profit/loss until you sell.</div>
             <a class="btn-mini btn-export" href="/api/export/holdings.csv" download="paper-kite-holdings.csv">↓ CSV</a>
           </div>
+          <div id="holdings-cards" class="mobile-cards hidden" aria-label="Open holdings"></div>
           <div class="table-scroll">
           <table class="data-table data-table-holdings">
             <thead>
@@ -307,7 +297,7 @@
         </div>
 
         <div class="tab-body hidden" id="tab-pending">
-          <div class="hint hint-inline">Open <b>LIMIT</b> and <b>Stop-Loss (SL)</b> orders auto-fill when live Kite LTP crosses your target price.</div>
+          <div class="hint hint-inline">Open <b>LIMIT</b> and <b>Stop-Loss (SL)</b> orders auto-fill when the active provider quote crosses your target price.</div>
           <div class="table-scroll">
           <table class="data-table data-table-pending">
             <thead>
@@ -379,6 +369,7 @@
             </div>
           </div>
           <div class="hint hint-inline">Your trade journal — compare <b>Charges</b>, <b>Tags</b>, and <b>Notes</b> across buys and sells to learn what worked.</div>
+          <div id="history-cards" class="mobile-cards hidden" aria-label="Trade history"></div>
           <div class="table-scroll">
           <table class="data-table data-table-history">
             <thead>
@@ -527,7 +518,7 @@
         <div class="field">
           <label for="order-type">Order Type</label>
           <select id="order-type">
-            <option value="MARKET">Market (Live Kite LTP)</option>
+            <option value="MARKET">Market (Current Provider Quote)</option>
             <option value="LIMIT_SIM">Custom Test Price (Instant)</option>
             <option value="LIMIT">Limit (Pending Auto-Fill)</option>
             <option value="SL">Stop-Loss (Pending Auto-Fill)</option>
@@ -537,7 +528,8 @@
         <div class="field-row">
           <div class="field">
             <label for="order-qty">Qty</label>
-            <input type="number" id="order-qty" value="1" min="1" step="1" />
+            <input type="text" inputmode="numeric" id="order-qty" value="1" autocomplete="off" aria-describedby="order-qty-error" />
+            <div class="field-error hidden" id="order-qty-error" role="alert"></div>
           </div>
           <div class="field">
             <label for="order-price" id="order-price-label">Price (₹)</label>
@@ -576,7 +568,7 @@
             <input type="text" id="order-note" placeholder="Why this trade?" />
           </div>
         </div>
-        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage on Zerodha). Use <i>Limit / Stop-Loss</i> to queue pending orders that auto-fill on live LTP.</div>
+        <div class="hint hint-box"><b>CNC</b> means delivery (no leverage, ₹0 brokerage estimate). Use <i>Limit / Stop-Loss</i> to queue pending orders that auto-fill on incoming quotes.</div>
 
         <div class="estimate-box mono">
           <div class="est-row"><span>Order Value</span><span id="est-gross">₹0.00</span></div>
@@ -606,7 +598,7 @@
         <div class="toast hidden" id="ticket-toast"></div>
       </div>
       <div class="ticket-footer">
-        No real orders are placed. Uses live Zerodha Kite market data &amp; exact CNC charge estimates.
+        No real orders are placed. Uses active market-data provider quotes &amp; CNC charge estimates.
       </div>
     </aside>
   </main>
@@ -748,7 +740,8 @@
           <div class="acm-kv"><span class="s-label">Order Type</span><strong id="acm-type" class="mono">—</strong></div>
           <div class="acm-kv">
             <label for="acm-qty" class="s-label">Quantity</label>
-            <input type="number" id="acm-qty" min="1" step="1" class="acm-input mono" />
+            <input type="text" inputmode="numeric" id="acm-qty" class="acm-input mono" autocomplete="off" aria-describedby="acm-qty-error" />
+            <div class="field-error hidden" id="acm-qty-error" role="alert"></div>
           </div>
           <div class="acm-kv">
             <label for="acm-price" class="s-label" id="acm-price-label">Price (₹)</label>
@@ -779,7 +772,7 @@
       <div class="modal-header">
         <div>
           <h2 id="guide-title">paper-kite — Beginner User Guide</h2>
-          <p class="muted" style="margin:2px 0 0;font-size:12px;">Safe simulated investing powered by real Zerodha Kite data</p>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">Safe simulated investing with your configured market-data provider</p>
         </div>
         <button class="btn-ghost" id="guide-close" aria-label="Close guide">✕ Close</button>
       </div>
@@ -881,7 +874,7 @@
             <div class="s-card">
               <div class="s-label">Trading Mode</div>
               <div class="s-val" id="sg-mode">PAPER_TRADING</div>
-              <div class="s-sub">Virtual funds only · Read-only Kite data</div>
+              <div class="s-sub">Virtual funds only · Read-only market data</div>
             </div>
             <div class="s-card">
               <div class="s-label">Starting Capital</div>
@@ -924,7 +917,7 @@
           <div class="guide-banner" style="margin-bottom:12px;">
             <div class="guide-banner-title">● Phase 1: Rule-Based Trading Coach (Zero Cost)</div>
             <div class="guide-banner-sub">
-              Checks position sizing, fee drag, market hours, RSI stretch, and journal discipline using your live Kite data.
+              Checks position sizing, fee drag, market hours, RSI stretch, and journal discipline using your configured market-data provider.
               Tune your guardrails below. Conversational chat powered by <strong>OpenRouter (DeepSeek)</strong> plugs in during Phase 2.
             </div>
           </div>
@@ -1110,7 +1103,7 @@
             <div class="s-card">
               <div class="s-label">Capabilities</div>
               <div class="s-val mono" id="mcp-caps">—</div>
-              <div class="s-sub">Read-only Kite CLI · dry_run enabled</div>
+              <div class="s-sub">Read-only market data · dry_run enabled</div>
             </div>
             <div class="s-card">
               <div class="s-label">Local Probe</div>
@@ -1211,7 +1204,7 @@
         <!-- TAB: Auth & Security -->
         <section class="stab-pane hidden" id="stab-auth">
           <div class="guide-banner" style="margin-bottom:12px;">
-            <div class="guide-banner-title">● Safety Guarantee: Read-Only Zerodha Kite CLI</div>
+            <div class="guide-banner-title">● Safety Guarantee: Simulation Only (No Real Orders)</div>
             <div class="guide-banner-sub">
               Both the web dashboard and MCP server only call <code>market quote</code>, <code>market ltp</code>, <code>historical candles</code>, and <code>margins charges</code>.
               No real orders, GTTs, or alerts are ever placed. Secrets are never returned by API endpoints.
@@ -1301,7 +1294,7 @@
 
   <!-- Co-Pilot Chat Drawer -->
   <div class="coach-drawer-backdrop hidden" id="coach-drawer-backdrop"></div>
-  <aside class="coach-drawer hidden" id="coach-drawer" aria-label="Coach chat">
+  <aside class="coach-drawer hidden" id="coach-drawer" role="dialog" aria-modal="true" aria-label="Trading Coach chat">
     <div class="cdw-resize-handle" id="cdw-resize-handle" title="Drag to resize"></div>
     <div class="cdw-head">
       <div>

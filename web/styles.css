@@ -11,6 +11,7 @@
   --down: #ef4444;
   --warn-bg: rgba(245, 158, 11, 0.14);
   --warn-text: #f59e0b;
+  --warn: var(--warn-text);
   --coach: #a78bfa;
   --coach-strong: #7c3aed;
   --coach-hover: #6d28d9;
@@ -28,12 +29,13 @@
   --panel-2: #f8fafc;
   --border: #e2e8f0;
   --text: #0f172a;
-  --muted: #64748b;
-  --accent: #2563eb;
-  --up: #059669;
-  --down: #dc2626;
+  --muted: #475569;
+  --accent: #1d4ed8;
+  --up: #047857;
+  --down: #b91c1c;
   --warn-bg: rgba(217, 119, 6, 0.12);
-  --warn-text: #b45309;
+  --warn-text: #92400e;
+  --warn: var(--warn-text);
   --coach: #6d28d9;
   --coach-strong: #7c3aed;
   --coach-hover: #5b21b6;
@@ -72,6 +74,32 @@ code, pre, .code-mono {
   font-family: var(--font-mono);
 }
 .hidden { display: none !important; }
+.wl-select-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 .muted { color: var(--muted); }
 .pos { color: var(--up); }
 .neg { color: var(--down); }
@@ -104,7 +132,81 @@ code, pre, .code-mono {
 .badge-short { display: none; }
 .chart-quick-actions { display: none; }
 .mobile-nav { display: none; }
-.table-scroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.mobile-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mobile-empty {
+  padding: 16px;
+  text-align: center;
+  font-size: 12.5px;
+}
+.m-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.m-card-total {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 700;
+}
+.mc-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.mc-sym {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--text);
+}
+.mc-side { font-size: 11px; margin-left: 4px; }
+.mc-sub { font-size: 11px; margin-top: 1px; }
+.mc-pnl { text-align: right; flex-shrink: 0; }
+.mc-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.mc-k {
+  display: block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.mc-v {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.mc-note { font-size: 11.5px; line-height: 1.35; }
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  position: relative;
+}
 
 /* Market status pill */
 .market-pill {
@@ -731,6 +833,41 @@ code, pre, .code-mono {
   border-bottom: 1px solid var(--border);
 }
 .ohlc-strip b { color: var(--text); font-weight: 600; }
+.chart-stage {
+  position: relative;
+  flex: 1;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+}
+.chart-state-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  z-index: 4;
+}
+.chart-stale-badge {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  z-index: 3;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(217, 119, 6, 0.16);
+  color: var(--warn);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+}
 .chart-container { flex: 1; min-height: 220px; width: 100%; }
 
 /* Bottom tabs */
@@ -899,6 +1036,17 @@ code, pre, .code-mono {
 .btn-submit.buy { background: var(--up); }
 .btn-submit.sell { background: var(--down); }
 .btn-submit:disabled { opacity: 0.6; cursor: not-allowed; }
+.field-error {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--down);
+  font-weight: 500;
+}
+input[aria-invalid="true"] {
+  border-color: var(--down) !important;
+  box-shadow: 0 0 0 1px var(--down);
+}
 
 .toast {
   padding: 8px 10px;
@@ -1647,9 +1795,24 @@ body[data-page="settings"] .settings-page { display: flex !important; }
     -webkit-overflow-scrolling: touch;
     white-space: nowrap;
     padding: 0 4px;
+    mask-image: linear-gradient(to right, black 90%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, black 90%, transparent 100%);
   }
   .tab { padding: 11px 12px; font-size: 12.5px; flex-shrink: 0; }
   .tab-body { padding: 6px 10px 12px; }
+  .table-scroll {
+    mask-image: linear-gradient(to right, black 92%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, black 92%, transparent 100%);
+  }
+  @media (max-width: 380px) {
+    .mc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ohlc-strip {
+      flex-wrap: wrap;
+      white-space: normal;
+      row-gap: 4px;
+      column-gap: 10px;
+    }
+  }
   .data-table-holdings { min-width: 680px; }
   .data-table-history { min-width: 680px; }
   .data-table-holdings th:first-child,
@@ -2683,6 +2846,18 @@ body.cdw-resizing {
   background: var(--panel-2, rgba(148, 163, 184, 0.1));
   color: var(--muted, #94a3b8);
   white-space: nowrap;
+}
+.quote-stale { color: var(--warn); font-weight: 600; }
+.quote-unavail { color: var(--down); font-weight: 600; }
+.badge-provider.stale {
+  background: rgba(217, 119, 6, 0.16);
+  color: var(--warn);
+  border: 1px solid rgba(217, 119, 6, 0.4);
+}
+.badge-provider.unavailable {
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--down);
+  border: 1px solid rgba(239, 68, 68, 0.4);
 }
 .badge-provider.delayed {
   border-color: rgba(245, 158, 11, 0.4);

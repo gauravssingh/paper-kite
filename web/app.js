@@ -13,6 +13,9 @@ const state = {
   equitySeries: null,
   benchSeries: null,
   lastCandles: [],
+  lastCandlesKey: "",
+  candlesReqSeq: 0,
+  candlesAbort: null,
   activeInds: new Set(["markers"]),
   tagFilter: "",
   historyFilters: {
@@ -24,6 +27,8 @@ const state = {
     to: "",
   },
   estTimer: null,
+  estReqSeq: 0,
+  stateReqSeq: 0,
   coachExplainOpen: false,
   coachCheckSeq: 0,
   coachChatMessages: [],
@@ -35,22 +40,28 @@ function isMobileLayout() {
   return window.matchMedia("(max-width: 768px)").matches;
 }
 
+function resizeChartToContainer() {
+  if (!state.chart) return;
+  const el = $("chart-container");
+  if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+    state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+    state.chart.timeScale().fitContent();
+  }
+}
+
 function setMobileView(view) {
   if (document.body.getAttribute("data-page") === "settings") {
     closeSettingsModal();
   }
   document.body.setAttribute("data-mobile-view", view);
   document.querySelectorAll(".mnav-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === view);
+    const active = btn.dataset.view === view;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   if (view === "chart" && state.chart) {
-    requestAnimationFrame(() => {
-      const el = $("chart-container");
-      if (el && el.clientWidth > 0 && el.clientHeight > 0) {
-        state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
-        state.chart.timeScale().fitContent();
-      }
-    });
+    requestAnimationFrame(resizeChartToContainer);
   }
   if (isMobileLayout()) {
     const ws = document.querySelector(".workspace");
@@ -59,16 +70,50 @@ function setMobileView(view) {
   }
 }
 
-function fmtINR(v, signed = false) {
-  const n = Number(v || 0);
-  const abs = Math.abs(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  if (n < 0) return `-₹${abs}`;
-  if (signed && n > 0) return `+₹${abs}`;
-  return `₹${abs}`;
-}
+window.addEventListener("orientationchange", () => {
+  setTimeout(resizeChartToContainer, 120);
+});
+window.addEventListener("resize", () => {
+  if (document.body.getAttribute("data-mobile-view") === "chart" || !isMobileLayout()) {
+    resizeChartToContainer();
+  }
+});
+window.matchMedia("(max-width: 768px)").addEventListener("change", () => {
+  if (state.data) {
+    renderHoldings();
+    renderHistory();
+  }
+});
 
-function clsSign(v) {
-  return Number(v) > 0 ? "pos" : Number(v) < 0 ? "neg" : "";
+const {
+  escapeHtml,
+  fmtINR,
+  clsSign,
+  pnlSignPrefix,
+  validateOrderQty,
+  getProviderDisplay,
+  getQuoteFreshness,
+} = window.PaperKiteUtils;
+
+function applyQtyValidation(inputEl, errorEl, submitBtn) {
+  if (!inputEl) return { valid: false, qty: null, error: "Quantity field missing." };
+  const result = validateOrderQty(inputEl.value);
+  if (result.valid) {
+    inputEl.removeAttribute("aria-invalid");
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    if (submitBtn) submitBtn.disabled = false;
+  } else {
+    inputEl.setAttribute("aria-invalid", "true");
+    if (errorEl) {
+      errorEl.textContent = result.error;
+      errorEl.classList.remove("hidden");
+    }
+    if (submitBtn) submitBtn.disabled = true;
+  }
+  return result;
 }
 
 function getActiveQuote() {
@@ -82,47 +127,92 @@ function getOwnedQty(sym) {
   return h ? h.qty : 0;
 }
 
+function setChartOverlay(message, showRetry = false) {
+  const overlay = $("chart-state-overlay");
+  const msgEl = $("chart-state-msg");
+  const retryBtn = $("chart-retry-btn");
+  if (!overlay || !msgEl) return;
+  if (!message) {
+    overlay.classList.add("hidden");
+    return;
+  }
+  msgEl.textContent = message;
+  if (retryBtn) retryBtn.classList.toggle("hidden", !showRetry);
+  overlay.classList.remove("hidden");
+}
+
+function setChartStaleBadge(message) {
+  const el = $("chart-stale-badge");
+  if (!el) return;
+  if (!message) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.textContent = message;
+  el.classList.remove("hidden");
+}
+
 function initChart() {
   const el = $("chart-container");
-  const isLight = document.documentElement.getAttribute("data-theme") === "light";
-  state.chart = LightweightCharts.createChart(el, {
-    layout: {
-      background: { color: "transparent" },
-      textColor: isLight ? "#475569" : "#94a3b8",
-    },
-    grid: {
-      vertLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
-      horzLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
-    },
-    rightPriceScale: { borderColor: isLight ? "#e2e8f0" : "#232c3f" },
-    timeScale: {
-      borderColor: isLight ? "#e2e8f0" : "#232c3f",
-      timeVisible: state.interval !== "day",
-    },
-    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
-  });
-  state.candleSeries = state.chart.addSeries(LightweightCharts.CandlestickSeries, {
-    upColor: "#10b981",
-    downColor: "#ef4444",
-    borderUpColor: "#10b981",
-    borderDownColor: "#ef4444",
-    wickUpColor: "#10b981",
-    wickDownColor: "#ef4444",
-  }, 0);
-  state.markersPlugin = LightweightCharts.createSeriesMarkers(state.candleSeries, []);
-  state.volumeSeries = state.chart.addSeries(LightweightCharts.HistogramSeries, {
-    priceFormat: { type: "volume" },
-    priceScaleId: "",
-  }, 0);
-  state.volumeSeries.priceScale().applyOptions({
-    scaleMargins: { top: 0.82, bottom: 0 },
-  });
+  if (!el) return false;
+  if (state.chart) return true;
+  if (typeof window.LightweightCharts === "undefined") {
+    setChartOverlay("Chart library failed to load. Portfolio, watchlist, and order ticket remain available.", true);
+    return false;
+  }
+  try {
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    state.chart = LightweightCharts.createChart(el, {
+      layout: {
+        background: { color: "transparent" },
+        textColor: isLight ? "#475569" : "#94a3b8",
+      },
+      grid: {
+        vertLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
+        horzLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
+      },
+      rightPriceScale: { borderColor: isLight ? "#e2e8f0" : "#232c3f" },
+      timeScale: {
+        borderColor: isLight ? "#e2e8f0" : "#232c3f",
+        timeVisible: state.interval !== "day",
+      },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+    });
+    state.candleSeries = state.chart.addSeries(LightweightCharts.CandlestickSeries, {
+      upColor: "#10b981",
+      downColor: "#ef4444",
+      borderUpColor: "#10b981",
+      borderDownColor: "#ef4444",
+      wickUpColor: "#10b981",
+      wickDownColor: "#ef4444",
+    }, 0);
+    state.markersPlugin = LightweightCharts.createSeriesMarkers(state.candleSeries, []);
+    state.volumeSeries = state.chart.addSeries(LightweightCharts.HistogramSeries, {
+      priceFormat: { type: "volume" },
+      priceScaleId: "",
+    }, 0);
+    state.volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.82, bottom: 0 },
+    });
 
-  new ResizeObserver(() => {
-    if (state.chart) {
-      state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => {
+        if (state.chart && el.clientWidth > 0 && el.clientHeight > 0) {
+          state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+        }
+      }).observe(el);
     }
-  }).observe(el);
+    setChartOverlay("");
+    return true;
+  } catch (err) {
+    state.chart = null;
+    state.candleSeries = null;
+    state.volumeSeries = null;
+    state.markersPlugin = null;
+    setChartOverlay(`Chart unavailable: ${err?.message || "initialization failed"}.`, true);
+    return false;
+  }
 }
 
 function calcSMA(candles, period) {
@@ -279,23 +369,49 @@ function renderIndicators() {
 }
 
 async function loadCandles() {
-  if (!state.chart) return;
+  if (!state.chart && !initChart()) return;
+  const reqSeq = ++state.candlesReqSeq;
+  if (state.candlesAbort) {
+    try { state.candlesAbort.abort(); } catch {}
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.candlesAbort = controller;
+  const key = `${state.activeSymbol}::${state.interval}`;
+  const hasMatchingData = state.lastCandlesKey === key && state.lastCandles.length > 0;
+  if (!hasMatchingData) {
+    setChartOverlay("Loading chart data…", false);
+    setChartStaleBadge("");
+  }
   try {
-    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(state.activeSymbol)}&interval=${state.interval}`);
+    const res = await fetch(
+      `/api/candles?symbol=${encodeURIComponent(state.activeSymbol)}&interval=${encodeURIComponent(state.interval)}`,
+      controller ? { signal: controller.signal } : undefined
+    );
     const data = await res.json();
+    if (reqSeq !== state.candlesReqSeq) return;
     if (!res.ok) {
       if (data?.auth_expired) {
         renderKiteBanner({
           ok: false,
           auth_expired: true,
-          message: data.error || "Kite session expired",
+          message: data.error || "Provider session expired",
           reauth_cmd: data.reauth_cmd || "kite auth login",
         });
       }
       throw new Error(data.error || "Failed to load candles");
     }
-    const candles = data.candles || [];
+    const candles = Array.isArray(data.candles) ? data.candles : [];
+    if (!candles.length) {
+      state.lastCandles = [];
+      state.lastCandlesKey = key;
+      state.candleSeries.setData([]);
+      state.volumeSeries.setData([]);
+      setChartStaleBadge("");
+      setChartOverlay(`No chart data available for ${state.activeSymbol}.`, true);
+      return;
+    }
     state.lastCandles = candles;
+    state.lastCandlesKey = key;
     state.candleSeries.setData(
       candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }))
     );
@@ -309,11 +425,26 @@ async function loadCandles() {
     state.chart.applyOptions({ timeScale: { timeVisible: state.interval !== "day" } });
     renderIndicators();
     state.chart.timeScale().fitContent();
+    setChartOverlay("");
+    setChartStaleBadge(data.stale ? "Stale chart data" : "");
     if (state.coachExplainOpen) fetchChartExplain();
   } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== state.candlesReqSeq) return;
     console.error("Candles error:", err);
+    if (hasMatchingData) {
+      setChartStaleBadge(`Stale — refresh failed: ${err?.message || "network error"}`);
+      setChartOverlay("");
+    } else {
+      setChartStaleBadge("");
+      setChartOverlay(`Unable to load chart: ${err?.message || "network error"}`, true);
+    }
   }
 }
+
+$("chart-retry-btn")?.addEventListener("click", async () => {
+  if (!state.chart && !initChart()) return;
+  await loadCandles();
+});
 
 function renderMarketStatus(ms) {
   const pill = $("market-pill");
@@ -353,9 +484,14 @@ function renderSymbolBreakdown() {
 function renderEquityCurve(bench) {
   const el = $("equity-chart-container");
   if (!el || !state.data) return;
+  if (typeof window.LightweightCharts === "undefined") {
+    el.textContent = "Equity chart unavailable (chart library not loaded).";
+    return;
+  }
   const snaps = state.data.snapshots || [];
   if (!snaps.length) return;
   const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  try {
   if (!state.equityChart) {
     state.equityChart = LightweightCharts.createChart(el, {
       layout: { background: { color: "transparent" }, textColor: isLight ? "#475569" : "#94a3b8" },
@@ -395,6 +531,9 @@ function renderEquityCurve(bench) {
     state.benchSeries.setData(bench.series.map((p) => ({ time: p.date, value: Number(p.bench_equity) })));
   }
   state.equityChart.timeScale().fitContent();
+  } catch (err) {
+    el.textContent = `Equity chart unavailable: ${err?.message || "render error"}`;
+  }
 }
 
 async function fetchBenchmark() {
@@ -475,21 +614,26 @@ function renderTopMetrics() {
   const sells = trades.filter((t) => t.side === "SELL");
   const wins = sells.filter((t) => Number(t.realized_pnl) > 0).length;
 
-  // Compact topbar metrics
+  // Provider-aware badge using backend metadata
   const pBadge = $("provider-badge");
-  const prov = state.data.provider;
-  if (pBadge && prov) {
-    pBadge.textContent = prov.label || prov.name || "Data";
-    pBadge.className = `badge-provider ${prov.delayed ? "delayed" : "live"}`;
+  const provInfo = getProviderDisplay(state.data.provider);
+  if (pBadge) {
+    pBadge.textContent = provInfo.text;
+    pBadge.title = provInfo.title;
+    pBadge.className = `badge-provider ${provInfo.cls}`;
   }
-  $("m-equity").textContent = fmtINR(s.total_equity);
-  $("m-cash").textContent = fmtINR(s.cash);
+  if ($("m-equity")) $("m-equity").textContent = fmtINR(s.total_equity);
+  if ($("m-cash")) $("m-cash").textContent = fmtINR(s.cash);
   const u = $("m-unrealized");
-  u.textContent = fmtINR(s.unrealized_pnl, true);
-  u.className = `value mono ${clsSign(s.unrealized_pnl)}`;
+  if (u) {
+    u.textContent = fmtINR(s.unrealized_pnl, true);
+    u.className = `value mono ${clsSign(s.unrealized_pnl)}`;
+  }
   const r = $("m-realized");
-  r.textContent = fmtINR(s.realized_pnl, true);
-  r.className = `value mono ${clsSign(s.realized_pnl)}`;
+  if (r) {
+    r.textContent = fmtINR(s.realized_pnl, true);
+    r.className = `value mono ${clsSign(s.realized_pnl)}`;
+  }
 
   // Center performance hero strip
   $("p-equity").textContent = fmtINR(s.total_equity);
@@ -545,7 +689,7 @@ function renderTopMetrics() {
         const pct = eq > 0 ? (row.value / eq) * 100 : 0;
         return `
           <div class="bd-row">
-            <span class="mono"><b>${row.label}</b></span>
+            <span class="mono"><b>${escapeHtml(row.label)}</b></span>
             <div class="bd-bar"><div class="bd-fill ${row.cash ? "cash" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
             <span class="bd-val mono">${pct.toFixed(1)}% · ${fmtINR(row.value)}</span>
           </div>`;
@@ -565,17 +709,19 @@ function renderWatchlist() {
     const [ex, ts] = item.symbol.split(":");
     const row = document.createElement("div");
     row.className = `wl-item ${item.symbol === state.activeSymbol ? "active" : ""}`;
+    const priceText = item.ltp ? item.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 }) : "—";
+    const chgText = `${pnlSignPrefix(item.change)}${item.change >= 0 ? "+" : ""}${item.change_pct.toFixed(2)}%`;
     row.innerHTML = `
-      <div>
-        <div class="wl-sym">${escapeHtml(ts || "")}</div>
-        <div class="wl-ex">${escapeHtml(ex || "")}</div>
-      </div>
+      <button type="button" class="wl-select-btn" aria-pressed="${item.symbol === state.activeSymbol ? "true" : "false"}">
+        <span class="wl-sym">${escapeHtml(ts || "")}</span>
+        <span class="wl-ex">${escapeHtml(ex || "")}</span>
+      </button>
       <div style="display:flex;align-items:center;gap:6px;">
         <div class="wl-right mono">
-          <div class="wl-price">${item.ltp ? item.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 }) : "—"}</div>
-          <div class="wl-chg ${clsSign(item.change)}">${item.change >= 0 ? "+" : ""}${item.change_pct.toFixed(2)}%</div>
+          <div class="wl-price">${escapeHtml(priceText)}</div>
+          <div class="wl-chg ${clsSign(item.change)}">${escapeHtml(chgText)}</div>
         </div>
-        <button class="wl-del" title="Remove">×</button>
+        <button type="button" class="wl-del" title="Remove ${escapeHtml(item.symbol)}" aria-label="Remove ${escapeHtml(item.symbol)} from watchlist">×</button>
       </div>
     `;
     row.querySelector(".wl-del").addEventListener("click", async (e) => {
@@ -587,7 +733,7 @@ function renderWatchlist() {
       });
       await fetchState();
     });
-    row.addEventListener("click", () => selectSymbol(item.symbol));
+    row.querySelector(".wl-select-btn").addEventListener("click", () => selectSymbol(item.symbol));
     list.appendChild(row);
   });
 }
@@ -611,11 +757,33 @@ function renderActiveHeader() {
   $("s-close").textContent = q.prev_close.toFixed(2);
   $("s-lc").textContent = q.lower_circuit ? Number(q.lower_circuit).toFixed(2) : "—";
   $("s-uc").textContent = q.upper_circuit ? Number(q.upper_circuit).toFixed(2) : "—";
-  $("s-time").textContent = q.last_trade_time ? `Last trade: ${q.last_trade_time}` : "";
+  const qFresh = getQuoteFreshness(q);
+  const timeParts = [];
+  if (q.last_trade_time) timeParts.push(`Last trade: ${q.last_trade_time}`);
+  else if (qFresh.timestamp) timeParts.push(`As of: ${qFresh.timestamp}`);
+  if (qFresh.status === "stale") timeParts.push(qFresh.label);
+  else if (qFresh.status === "unavailable") timeParts.push("Quote unavailable");
+  const timeEl = $("s-time");
+  timeEl.textContent = timeParts.join(" · ");
+  timeEl.className = qFresh.status === "stale" ? "quote-stale" : qFresh.status === "unavailable" ? "quote-unavail" : "muted";
 
   if ($("order-type").value === "MARKET") {
     $("order-price").value = q.ltp.toFixed(2);
   }
+}
+
+function bindSellButtons(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-sell]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectSymbol(btn.dataset.sell);
+      setSide("SELL");
+      $("order-qty").value = btn.dataset.qty;
+      applyQtyValidation($("order-qty"), $("order-qty-error"), $("btn-submit"));
+      scheduleEstimate();
+      if (isMobileLayout()) setMobileView("trade");
+    });
+  });
 }
 
 function renderHoldings() {
@@ -623,6 +791,61 @@ function renderHoldings() {
   const eq = Number(state.data.summary.total_equity) || 0;
   $("h-count").textContent = holdings.length;
   const tbody = $("holdings-tbody");
+  const cards = $("holdings-cards");
+  const tableWrap = tbody ? tbody.closest(".table-scroll") : null;
+  const mobile = isMobileLayout();
+
+  if (mobile && cards) {
+    if (tableWrap) tableWrap.classList.add("hidden");
+    cards.classList.remove("hidden");
+    if (!holdings.length) {
+      cards.innerHTML = `<div class="muted mobile-empty">No open paper holdings yet. Place a simulated BUY from Trade.</div>`;
+      return;
+    }
+    const s = state.data.summary;
+    const totCls = clsSign(s.unrealized_pnl);
+    const totPct = Number(s.invested) > 0 ? (Number(s.unrealized_pnl) / Number(s.invested)) * 100 : 0;
+    cards.innerHTML =
+      holdings
+        .map((h) => {
+          const wt = eq > 0 ? (Number(h.current_value) / eq) * 100 : 0;
+          const cls = clsSign(h.pnl);
+          const symEsc = escapeHtml(h.symbol);
+          const nameEsc = h.name ? `<div class="mc-sub muted">${escapeHtml(h.name)}</div>` : "";
+          return `
+          <article class="m-card">
+            <div class="mc-top">
+              <div>
+                <div class="mc-sym">${symEsc}</div>
+                ${nameEsc}
+              </div>
+              <div class="mc-pnl">
+                <span class="pnl-pill ${cls}">${pnlSignPrefix(h.pnl)}${fmtINR(h.pnl, true)} (${h.pnl_pct >= 0 ? "+" : ""}${Number(h.pnl_pct).toFixed(2)}%)</span>
+              </div>
+            </div>
+            <div class="mc-grid mono">
+              <div><span class="mc-k">Qty</span><span class="mc-v">${escapeHtml(h.qty)}</span></div>
+              <div><span class="mc-k">Avg</span><span class="mc-v">₹${Number(h.avg_price).toFixed(2)}</span></div>
+              <div><span class="mc-k">LTP</span><span class="mc-v">₹${Number(h.ltp).toFixed(2)}</span></div>
+              <div><span class="mc-k">Value</span><span class="mc-v">${fmtINR(h.current_value)}</span></div>
+            </div>
+            <div class="mc-foot">
+              <span class="muted mono">Weight ${wt.toFixed(1)}% · Cost ${fmtINR(h.invested)}</span>
+              <button type="button" class="btn-mini" data-sell="${symEsc}" data-qty="${escapeHtml(h.qty)}">Sell</button>
+            </div>
+          </article>`;
+        })
+        .join("") +
+      `<div class="m-card m-card-total">
+        <span class="mc-k">Total Open Holdings</span>
+        <span class="pnl-pill ${totCls}">${pnlSignPrefix(s.unrealized_pnl)}${fmtINR(s.unrealized_pnl, true)} (${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%)</span>
+      </div>`;
+    bindSellButtons(cards);
+    return;
+  }
+
+  if (cards) cards.classList.add("hidden");
+  if (tableWrap) tableWrap.classList.remove("hidden");
   if (!holdings.length) {
     tbody.innerHTML = `<tr><td colspan="9" class="muted" style="padding:16px;text-align:center;">No open paper holdings yet. Place a simulated BUY on the right.</td></tr>`;
     return;
@@ -631,22 +854,23 @@ function renderHoldings() {
     .map((h) => {
       const wt = eq > 0 ? (Number(h.current_value) / eq) * 100 : 0;
       const cls = clsSign(h.pnl);
+      const symEsc = escapeHtml(h.symbol);
       return `
       <tr>
-        <td><b>${h.symbol}</b></td>
+        <td><b>${symEsc}</b></td>
         <td>
           <div class="weight-cell mono">
             <div class="weight-bar"><div class="weight-fill" style="width:${Math.min(100, wt).toFixed(1)}%"></div></div>
             <span class="muted">${wt.toFixed(1)}%</span>
           </div>
         </td>
-        <td class="num">${h.qty}</td>
-        <td class="num">${h.avg_price.toFixed(2)}</td>
-        <td class="num">${h.ltp.toFixed(2)}</td>
+        <td class="num">${escapeHtml(h.qty)}</td>
+        <td class="num">${Number(h.avg_price).toFixed(2)}</td>
+        <td class="num">${Number(h.ltp).toFixed(2)}</td>
         <td class="num">${fmtINR(h.invested)}</td>
         <td class="num">${fmtINR(h.current_value)}</td>
-        <td class="num"><span class="pnl-pill ${cls}">${fmtINR(h.pnl, true)} (${h.pnl_pct >= 0 ? "+" : ""}${h.pnl_pct.toFixed(2)}%)</span></td>
-        <td class="num"><button class="btn-mini" data-sell="${h.symbol}" data-qty="${h.qty}">Sell</button></td>
+        <td class="num"><span class="pnl-pill ${cls}">${pnlSignPrefix(h.pnl)}${fmtINR(h.pnl, true)} (${h.pnl_pct >= 0 ? "+" : ""}${Number(h.pnl_pct).toFixed(2)}%)</span></td>
+        <td class="num"><button type="button" class="btn-mini" data-sell="${symEsc}" data-qty="${escapeHtml(h.qty)}">Sell</button></td>
       </tr>`;
     })
     .join("");
@@ -659,18 +883,10 @@ function renderHoldings() {
       <td colspan="5">Total Open Holdings</td>
       <td class="num">${fmtINR(s.invested)}</td>
       <td class="num">${fmtINR(s.holdings_value)}</td>
-      <td class="num"><span class="pnl-pill ${totCls}">${fmtINR(s.unrealized_pnl, true)} (${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%)</span></td>
+      <td class="num"><span class="pnl-pill ${totCls}">${pnlSignPrefix(s.unrealized_pnl)}${fmtINR(s.unrealized_pnl, true)} (${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%)</span></td>
       <td></td>
     </tr>`;
-  tbody.querySelectorAll("[data-sell]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      selectSymbol(btn.dataset.sell);
-      setSide("SELL");
-      $("order-qty").value = btn.dataset.qty;
-      scheduleEstimate();
-      if (isMobileLayout()) setMobileView("trade");
-    });
-  });
+  bindSellButtons(tbody);
 }
 
 function renderHistory() {
@@ -723,6 +939,50 @@ function renderHistory() {
   }
 
   const tbody = $("history-tbody");
+  const cards = $("history-cards");
+  const tableWrap = tbody ? tbody.closest(".table-scroll") : null;
+  const mobile = isMobileLayout();
+
+  if (mobile && cards) {
+    if (tableWrap) tableWrap.classList.add("hidden");
+    cards.classList.remove("hidden");
+    if (!trades.length) {
+      cards.innerHTML = `<div class="muted mobile-empty">${hasFilter ? "No trades match the selected filters." : "No simulated trades yet."}</div>`;
+      return;
+    }
+    cards.innerHTML = trades
+      .map((t) => {
+        const sideCls = t.side === "BUY" ? "pos" : "neg";
+        const realHtml = t.side === "SELL"
+          ? `<span class="${clsSign(t.realized_pnl)}">${pnlSignPrefix(t.realized_pnl)}${fmtINR(t.realized_pnl, true)}</span>`
+          : "—";
+        const tsEsc = escapeHtml(String(t.timestamp || "").replace("T", " ").slice(0, 16));
+        const bdHtml = t.backdated ? ` <span class="tag-chip">BD</span>` : "";
+        const tagHtml = t.tag ? `<span class="tag-chip">${escapeHtml(t.tag)}</span>` : "";
+        return `
+        <article class="m-card">
+          <div class="mc-top">
+            <div>
+              <div class="mc-sym">${escapeHtml(t.symbol)} <span class="${sideCls} mc-side">${escapeHtml(t.side)}</span>${bdHtml}</div>
+              <div class="mc-sub muted mono">${tsEsc}</div>
+            </div>
+            ${tagHtml}
+          </div>
+          <div class="mc-grid mono">
+            <div><span class="mc-k">Qty</span><span class="mc-v">${escapeHtml(t.qty)}</span></div>
+            <div><span class="mc-k">Price</span><span class="mc-v">₹${Number(t.price).toFixed(2)}</span></div>
+            <div><span class="mc-k">Charges</span><span class="mc-v">₹${Number(t.charges).toFixed(2)}</span></div>
+            <div><span class="mc-k">Realized</span><span class="mc-v">${realHtml}</span></div>
+          </div>
+          ${t.note ? `<div class="mc-note muted">${escapeHtml(t.note)}</div>` : ""}
+        </article>`;
+      })
+      .join("");
+    return;
+  }
+
+  if (cards) cards.classList.add("hidden");
+  if (tableWrap) tableWrap.classList.remove("hidden");
   if (!trades.length) {
     tbody.innerHTML = `<tr><td colspan="10" class="muted" style="padding:16px;text-align:center;">${hasFilter ? "No trades match the selected filters." : "No simulated trades yet."}</td></tr>`;
     return;
@@ -990,16 +1250,18 @@ async function fetchPortfolioDebrief() {
 }
 
 async function fetchEstimate() {
-  const qty = parseInt($("order-qty").value || "0", 10);
-  const price = parseFloat($("order-price").value || "0");
+  const qtyRes = applyQtyValidation($("order-qty"), $("order-qty-error"), $("btn-submit"));
+  const qty = qtyRes.valid ? qtyRes.qty : 0;
+  const price = Number($("order-price").value || "0");
   const rEl = $("est-realized");
-  if (!qty || qty <= 0 || !price || price <= 0) {
+  if (!qtyRes.valid || !Number.isFinite(price) || price <= 0) {
     $("est-gross").textContent = "₹0.00";
     $("est-charges").textContent = "₹0.00";
     $("est-total").textContent = "₹0.00";
     if (rEl) rEl.textContent = "—";
     return;
   }
+  const reqSeq = ++state.estReqSeq;
   const gross = qty * price;
   $("est-gross").textContent = fmtINR(gross);
   try {
@@ -1009,6 +1271,7 @@ async function fetchEstimate() {
       body: JSON.stringify({ symbol: state.activeSymbol, side: state.side, qty, price }),
     });
     const data = await res.json();
+    if (reqSeq !== state.estReqSeq) return;
     const ch = Number(data?.charges?.total || 0);
     $("est-charges").textContent = fmtINR(ch);
     const total = state.side === "BUY" ? gross + ch : gross - ch;
@@ -1074,20 +1337,22 @@ function renderKiteBanner(kiteStatus) {
   const copyBtn = $("kb-copy");
   if (kiteStatus.auth_expired) {
     const cmd = kiteStatus.reauth_cmd || "kite auth login";
-    titleEl.textContent = "Kite session expired";
-    msgEl.innerHTML = `Live quotes are paused. Run <code>${escapeHtml(cmd)}</code> in your terminal, then retry.`;
+    titleEl.textContent = "Provider session expired";
+    msgEl.innerHTML = `Market quotes are paused. Run <code>${escapeHtml(cmd)}</code> in your terminal, then retry.`;
     copyBtn.classList.remove("hidden");
   } else {
-    titleEl.textContent = "Kite data unavailable";
-    msgEl.textContent = kiteStatus.message || "Could not fetch live market quotes from kite CLI.";
+    titleEl.textContent = "Market data unavailable";
+    msgEl.textContent = kiteStatus.message || "Could not fetch quotes from the configured market-data provider.";
     copyBtn.classList.add("hidden");
   }
   banner.classList.remove("hidden");
 }
 
 async function fetchState() {
+  const reqSeq = ++state.stateReqSeq;
   const res = await fetch("/api/state");
   const data = await res.json();
+  if (reqSeq !== state.stateReqSeq) return;
   if (!res.ok) throw new Error(data.error || "Failed to load state");
   state.data = data;
   renderKiteBanner(data.kite_status);
@@ -1136,7 +1401,10 @@ $("order-type").addEventListener("change", (e) => {
   updateTicketStatic();
   scheduleEstimate();
 });
-$("order-qty").addEventListener("input", scheduleEstimate);
+$("order-qty").addEventListener("input", () => {
+  applyQtyValidation($("order-qty"), $("order-qty-error"), $("btn-submit"));
+  scheduleEstimate();
+});
 $("order-price").addEventListener("input", scheduleEstimate);
 const orderDateInput = $("order-date");
 if (orderDateInput) {
@@ -1191,8 +1459,12 @@ function activateBottomTab(tabName) {
   const targetTab = document.querySelector(`.tab[data-tab="${tabName}"]`);
   const targetBody = $(`tab-${tabName}`);
   if (!targetTab || !targetBody) return;
-  document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-  targetTab.classList.add("active");
+  document.querySelectorAll(".tab").forEach((t) => {
+    const active = t === targetTab;
+    t.classList.toggle("active", active);
+    t.setAttribute("aria-selected", active ? "true" : "false");
+    t.setAttribute("tabindex", active ? "0" : "-1");
+  });
   document.querySelectorAll(".tab-body").forEach((b) => b.classList.add("hidden"));
   targetBody.classList.remove("hidden");
 
@@ -1370,7 +1642,9 @@ function updateCoachModelLabel() {
   lbl.textContent = cfg ? `${cfg.llm_provider} · ${cfg.llm_model}` : "openrouter · deepseek/deepseek-chat";
 }
 
+let _coachLastFocused = null;
 function openCoachDrawer() {
+  _coachLastFocused = document.activeElement;
   updateCoachModelLabel();
   $("coach-drawer")?.classList.remove("hidden");
   $("coach-drawer-backdrop")?.classList.remove("hidden");
@@ -1380,6 +1654,10 @@ function openCoachDrawer() {
 function closeCoachDrawer() {
   $("coach-drawer")?.classList.add("hidden");
   $("coach-drawer-backdrop")?.classList.add("hidden");
+  if (_coachLastFocused && typeof _coachLastFocused.focus === "function") {
+    try { _coachLastFocused.focus(); } catch {}
+    _coachLastFocused = null;
+  }
 }
 
 function renderMarkdownSafe(text) {
@@ -1402,7 +1680,9 @@ function normalizePaperAction(obj) {
   const symbol = rawSym.includes(":") ? rawSym : `NSE:${rawSym}`;
   const rawType = String(obj.order_type || "LIMIT").toUpperCase();
   const order_type = ["MARKET", "LIMIT", "SL", "LIMIT_SIM"].includes(rawType) ? rawType : "LIMIT";
-  const qty = Math.max(1, parseInt(obj.qty, 10) || 1);
+  const qtyRes = validateOrderQty(obj.qty);
+  if (!qtyRes.valid) return null;
+  const qty = qtyRes.qty;
   const priceNum = obj.price != null && obj.price !== "" ? Number(obj.price) : null;
   const price = priceNum && Number.isFinite(priceNum) && priceNum > 0 ? Number(priceNum.toFixed(2)) : null;
   return {
@@ -1466,16 +1746,22 @@ let pendingConfirmedAction = null;
 
 async function refreshActionModalEstimate() {
   if (!pendingConfirmedAction) return;
-  const qty = Math.max(1, parseInt($("acm-qty")?.value || "1", 10) || 1);
-  let price = parseFloat($("acm-price")?.value || "0") || 0;
+  const qtyRes = applyQtyValidation($("acm-qty"), $("acm-qty-error"), $("acm-confirm"));
+  let price = Number($("acm-price")?.value || "0") || 0;
   if (price <= 0) {
     const q = (state.data?.watchlist || []).find((w) => w.symbol === pendingConfirmedAction.symbol);
     price = q?.ltp || 0;
   }
+  if ($("acm-total-label")) $("acm-total-label").textContent = pendingConfirmedAction.side === "BUY" ? "Total Debit" : "Net Proceeds";
+  if (!qtyRes.valid || !Number.isFinite(price) || price <= 0) {
+    if ($("acm-gross")) $("acm-gross").textContent = "₹0.00";
+    if ($("acm-charges")) $("acm-charges").textContent = "₹0.00";
+    if ($("acm-total")) $("acm-total").textContent = "₹0.00";
+    return;
+  }
+  const qty = qtyRes.qty;
   const gross = qty * price;
   if ($("acm-gross")) $("acm-gross").textContent = fmtINR(gross);
-  if ($("acm-total-label")) $("acm-total-label").textContent = pendingConfirmedAction.side === "BUY" ? "Total Debit" : "Net Proceeds";
-  if (qty <= 0 || price <= 0) return;
   try {
     const res = await fetch("/api/charges", {
       method: "POST",
@@ -1493,9 +1779,11 @@ async function refreshActionModalEstimate() {
 
 function closeActionConfirmModal() {
   pendingConfirmedAction = null;
-  $("action-confirm-modal")?.classList.add("hidden");
+  const modal = $("action-confirm-modal");
+  modal?.classList.add("hidden");
   const t = $("acm-toast");
   if (t) { t.classList.add("hidden"); t.textContent = ""; }
+  restoreModalFocus(modal);
 }
 
 function openActionConfirmModal(action) {
@@ -1533,6 +1821,7 @@ function openActionConfirmModal(action) {
   const t = $("acm-toast");
   if (t) { t.classList.add("hidden"); t.textContent = ""; }
   modal.classList.remove("hidden");
+  activateModalFocus(modal);
   refreshActionModalEstimate();
 }
 
@@ -1558,8 +1847,9 @@ $("acm-confirm")?.addEventListener("click", async () => {
   const toast = $("acm-toast");
   btn.disabled = true;
   try {
-    const qty = parseInt($("acm-qty")?.value || "0", 10);
-    if (!qty || qty <= 0) throw new Error("Quantity must be a positive integer.");
+    const qtyRes = applyQtyValidation($("acm-qty"), $("acm-qty-error"), btn);
+    if (!qtyRes.valid) throw new Error(qtyRes.error);
+    const qty = qtyRes.qty;
     const payload = {
       symbol: pendingConfirmedAction.symbol,
       side: pendingConfirmedAction.side,
@@ -1991,9 +2281,15 @@ if (histClearBtn) {
 
 $("btn-submit").addEventListener("click", async () => {
   const btn = $("btn-submit");
+  const qtyRes = applyQtyValidation($("order-qty"), $("order-qty-error"), btn);
+  if (!qtyRes.valid) {
+    showToast(qtyRes.error, false);
+    $("order-qty")?.focus();
+    return;
+  }
   btn.disabled = true;
   try {
-    const qty = parseInt($("order-qty").value || "0", 10);
+    const qty = qtyRes.qty;
     const otype = $("order-type").value;
     const tradeDate = ($("order-date")?.value || "").trim();
     const payload = {
@@ -2032,18 +2328,10 @@ $("btn-submit").addEventListener("click", async () => {
   } catch (err) {
     showToast(err.message, false);
   } finally {
-    btn.disabled = false;
+    const stillValid = validateOrderQty($("order-qty")?.value).valid;
+    btn.disabled = !stillValid;
   }
 });
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 function showWlMsg(msg, ok = true) {
   const el = $("wl-msg");
@@ -2057,6 +2345,11 @@ function showWlMsg(msg, ok = true) {
 function hideSearchResults() {
   const box = $("wl-search-results");
   if (box) box.classList.add("hidden");
+  const input = $("symbol-input");
+  if (input) {
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
 }
 
 async function addAndSelectSymbol(sym) {
@@ -2175,9 +2468,28 @@ document.querySelectorAll("#tf-group button").forEach((btn) => {
   });
 });
 
+function bindTablistKeyboard(selector, onActivate) {
+  const tabs = Array.from(document.querySelectorAll(selector));
+  tabs.forEach((tab, idx) => {
+    tab.addEventListener("keydown", (e) => {
+      let nextIdx = idx;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      else return;
+      e.preventDefault();
+      const target = tabs[nextIdx];
+      target.focus();
+      onActivate(target);
+    });
+  });
+}
+
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => activateBottomTab(tab.dataset.tab));
 });
+bindTablistKeyboard(".tab", (t) => activateBottomTab(t.dataset.tab));
 
 $("btn-refresh").addEventListener("click", async () => {
   kiteBannerDismissed = false;
@@ -2285,9 +2597,58 @@ document.addEventListener("click", (e) => {
   }
 });
 
+const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const _modalFocusStack = new WeakMap();
+
+function activateModalFocus(container) {
+  if (!container) return;
+  _modalFocusStack.set(container, document.activeElement);
+  requestAnimationFrame(() => {
+    const first = container.querySelector(FOCUSABLE_SEL);
+    if (first && typeof first.focus === "function") first.focus();
+  });
+}
+
+function restoreModalFocus(container) {
+  if (!container) return;
+  const prev = _modalFocusStack.get(container);
+  _modalFocusStack.delete(container);
+  if (prev && typeof prev.focus === "function") {
+    try { prev.focus(); } catch {}
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const activeModal = [
+    $("action-confirm-modal"),
+    $("welcome-modal"),
+    $("guide-modal"),
+    $("coach-drawer"),
+  ].find((el) => el && !el.classList.contains("hidden"));
+  if (!activeModal) return;
+  const items = Array.from(activeModal.querySelectorAll(FOCUSABLE_SEL)).filter((el) => el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+});
+
 const guideModal = $("guide-modal");
-$("btn-guide").addEventListener("click", () => guideModal.classList.remove("hidden"));
-$("guide-close").addEventListener("click", () => guideModal.classList.add("hidden"));
+$("btn-guide").addEventListener("click", () => {
+  guideModal.classList.remove("hidden");
+  activateModalFocus(guideModal);
+});
+$("guide-close").addEventListener("click", () => {
+  guideModal.classList.add("hidden");
+  restoreModalFocus(guideModal);
+});
 
 function closeProfileMenu() {
   profileMenu.classList.add("hidden");
@@ -2494,10 +2855,10 @@ function renderSettings(d) {
     .map((c) => `
       <div class="s-client-row">
         <div>
-          <div style="font-weight:600;font-size:12.5px;">${c.name}</div>
-          <div class="s-sub code-mono" style="font-size:10.5px;word-break:break-all;">${c.path}</div>
+          <div style="font-weight:600;font-size:12.5px;">${escapeHtml(c.name)}</div>
+          <div class="s-sub code-mono" style="font-size:10.5px;word-break:break-all;">${escapeHtml(c.path)}</div>
         </div>
-        <span class="s-pill ${c.registered ? "ok" : "off"}">${c.registered ? `Registered (${c.transport})` : "Not added"}</span>
+        <span class="s-pill ${c.registered ? "ok" : "off"}">${c.registered ? `Registered (${escapeHtml(c.transport)})` : "Not added"}</span>
       </div>`)
     .join("");
 
@@ -2583,7 +2944,10 @@ function closeSettingsModal(updateHash = true) {
 function switchSettingsTab(tab, updateHash = true) {
   const safeTab = VALID_SETTINGS_TABS.has(tab) ? tab : "general";
   document.querySelectorAll("#settings-tabs .stab").forEach((b) => {
-    b.classList.toggle("active", b.dataset.stab === safeTab);
+    const active = b.dataset.stab === safeTab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
   });
   document.querySelectorAll(".stab-pane").forEach((p) => {
     p.classList.toggle("hidden", p.id !== `stab-${safeTab}`);
@@ -2656,6 +3020,7 @@ $("settings-refresh").addEventListener("click", fetchSettingsStatus);
 document.querySelectorAll("#settings-tabs .stab").forEach((b) => {
   b.addEventListener("click", () => switchSettingsTab(b.dataset.stab));
 });
+bindTablistKeyboard("#settings-tabs .stab", (b) => switchSettingsTab(b.dataset.stab));
 $("mon-autorefresh").addEventListener("change", () => {
   if (document.body.getAttribute("data-page") === "settings") startSettingsPolling();
 });
@@ -3061,16 +3426,16 @@ async function runWizDoctor() {
       const row = document.createElement("div");
       row.className = "wiz-hc-item";
       row.innerHTML = `
-        <span class="wiz-hc-badge ${cls}">${c.status}</span>
+        <span class="wiz-hc-badge ${cls}">${escapeHtml(c.status)}</span>
         <div>
-          <div><strong>${c.name}</strong> — ${c.detail}</div>
-          ${c.fix ? `<div class="wiz-hc-fix">→ ${c.fix}</div>` : ""}
+          <div><strong>${escapeHtml(c.name)}</strong> — ${escapeHtml(c.detail)}</div>
+          ${c.fix ? `<div class="wiz-hc-fix">→ ${escapeHtml(c.fix)}</div>` : ""}
         </div>`;
       list.appendChild(row);
     });
     wizState.doctorLoaded = true;
   } catch (err) {
-    list.innerHTML = `<div class="wiz-hc-item"><span class="wiz-hc-badge fail">FAIL</span><div>Could not run diagnostics: ${err.message}</div></div>`;
+    list.innerHTML = `<div class="wiz-hc-item"><span class="wiz-hc-badge fail">FAIL</span><div>Could not run diagnostics: ${escapeHtml(err.message)}</div></div>`;
   }
 }
 
@@ -3109,6 +3474,7 @@ function openWizard() {
   renderWizChips();
   setWizStep(1);
   wizModal.classList.remove("hidden");
+  activateModalFocus(wizModal);
 }
 
 function maybeShowWelcome() {
@@ -3122,7 +3488,10 @@ function maybeShowWelcome() {
 
 function closeWizard() {
   try { localStorage.setItem("paper_kite_onboarded", "1"); } catch {}
-  if (wizModal) wizModal.classList.add("hidden");
+  if (wizModal) {
+    wizModal.classList.add("hidden");
+    restoreModalFocus(wizModal);
+  }
 }
 
 function showWizError(msg) {

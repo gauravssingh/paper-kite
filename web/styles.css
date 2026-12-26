@@ -2268,6 +2268,8 @@ body[data-page="settings"] .settings-page { display: flex !important; }
   top: 0;
   right: 0;
   width: min(420px, 100vw);
+  min-width: 340px;
+  max-width: min(860px, 92vw);
   height: 100dvh;
   background: var(--panel);
   border-left: 1px solid var(--border);
@@ -2275,6 +2277,34 @@ body[data-page="settings"] .settings-page { display: flex !important; }
   display: flex;
   flex-direction: column;
   box-shadow: -8px 0 28px rgba(0, 0, 0, 0.16);
+}
+.cdw-resize-handle {
+  position: absolute;
+  top: 0;
+  left: -4px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 5;
+  touch-action: none;
+}
+.cdw-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.15s;
+}
+.cdw-resize-handle:hover::after,
+.coach-drawer.resizing .cdw-resize-handle::after {
+  background: var(--coach-strong, var(--accent));
+}
+body.cdw-resizing {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 .cdw-head {
   display: flex;
@@ -2580,17 +2610,18 @@ body[data-page="settings"] .settings-page { display: flex !important; }
 .cdw-form {
   display: flex;
   gap: 8px;
-  align-items: center;
+  align-items: flex-end;
 }
 .cdw-form textarea {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 38px;
-  max-height: 110px;
+  max-height: 180px;
+  overflow-y: auto;
   resize: none;
   font-family: inherit;
   font-size: 12.75px;
-  line-height: 1.4;
+  line-height: 1.45;
   padding: 9px 11px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -2602,6 +2633,11 @@ body[data-page="settings"] .settings-page { display: flex !important; }
 .cdw-form textarea:focus {
   border-color: var(--coach-border);
   background: var(--panel);
+}
+.cdw-hint {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-top: -3px;
 }
 .cdw-send,
 .cdw-send.buy {
@@ -2626,13 +2662,18 @@ body[data-page="settings"] .settings-page { display: flex !important; }
     bottom: 0;
     left: 0;
     right: 0;
-    width: 100%;
+    width: 100% !important;
+    min-width: 0;
+    max-width: 100%;
     height: 82dvh;
     border-left: none;
     border-top: 1px solid var(--border);
     border-radius: 14px 14px 0 0;
   }
+  .cdw-resize-handle { display: none; }
   .cdw-form textarea { font-size: 16px; }
+  .cdw-hint { display: none; }
+}
 .badge-provider {
   font-size: 10px;
   font-weight: 600;

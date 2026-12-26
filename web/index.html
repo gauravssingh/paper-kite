@@ -27,7 +27,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=29" />
+  <link rel="stylesheet" href="/styles.css?v=31" />
   <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
@@ -1302,6 +1302,7 @@
   <!-- Co-Pilot Chat Drawer -->
   <div class="coach-drawer-backdrop hidden" id="coach-drawer-backdrop"></div>
   <aside class="coach-drawer hidden" id="coach-drawer" aria-label="Coach chat">
+    <div class="cdw-resize-handle" id="cdw-resize-handle" title="Drag to resize"></div>
     <div class="cdw-head">
       <div>
         <div class="cdw-title">Trading Coach</div>
@@ -1339,9 +1340,10 @@
         <textarea id="cdw-input" rows="1" placeholder="Ask about your portfolio or chart…"></textarea>
         <button type="submit" class="btn-submit buy cdw-send" id="cdw-send">Send</button>
       </form>
+      <div class="cdw-hint">Enter to send · Shift+Enter for new line</div>
     </div>
   </aside>
 
-  <script src="/app.js?v=30"></script>
+  <script src="/app.js?v=31"></script>
 </body>
 </html>

@@ -1666,7 +1666,10 @@ async function sendCoachChat(text) {
   renderCoachChatMessages();
   const box = $("cdw-messages");
   if (box) box.scrollTop = box.scrollHeight;
-  if (input) input.value = "";
+  if (input) {
+    input.value = "";
+    autoResizeCoachInput();
+  }
   if (sendBtn) {
     sendBtn.disabled = true;
     sendBtn.textContent = "…";
@@ -1751,12 +1754,70 @@ $("cdw-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
   sendCoachChat($("cdw-input")?.value || "");
 });
+function autoResizeCoachInput() {
+  const ta = $("cdw-input");
+  if (!ta) return;
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(180, Math.max(38, ta.scrollHeight))}px`;
+}
+
+$("cdw-input")?.addEventListener("input", autoResizeCoachInput);
 $("cdw-input")?.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     sendCoachChat($("cdw-input")?.value || "");
   }
 });
+
+// Resizable Coach drawer (desktop, persisted in localStorage)
+const COACH_WIDTH_KEY = "paper-kite-coach-width";
+const COACH_MIN_WIDTH = 340;
+function clampCoachWidth(w) {
+  const maxW = Math.max(COACH_MIN_WIDTH, Math.min(860, Math.floor(window.innerWidth * 0.92)));
+  return Math.max(COACH_MIN_WIDTH, Math.min(maxW, Math.round(w)));
+}
+(function initCoachResize() {
+  const drawer = $("coach-drawer");
+  const handle = $("cdw-resize-handle");
+  if (!drawer || !handle) return;
+  try {
+    const saved = Number(localStorage.getItem(COACH_WIDTH_KEY));
+    if (saved >= COACH_MIN_WIDTH) drawer.style.width = `${clampCoachWidth(saved)}px`;
+  } catch {}
+
+  let dragging = false;
+  handle.addEventListener("pointerdown", (e) => {
+    if (window.matchMedia("(max-width: 768px)").matches) return;
+    dragging = true;
+    drawer.classList.add("resizing");
+    document.body.classList.add("cdw-resizing");
+    handle.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const nextW = clampCoachWidth(window.innerWidth - e.clientX);
+    drawer.style.width = `${nextW}px`;
+  });
+  function stopDrag(e) {
+    if (!dragging) return;
+    dragging = false;
+    drawer.classList.remove("resizing");
+    document.body.classList.remove("cdw-resizing");
+    try {
+      if (e && handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+      const cur = parseInt(drawer.style.width, 10);
+      if (cur >= COACH_MIN_WIDTH) localStorage.setItem(COACH_WIDTH_KEY, String(cur));
+    } catch {}
+  }
+  handle.addEventListener("pointerup", stopDrag);
+  handle.addEventListener("pointercancel", stopDrag);
+  window.addEventListener("resize", () => {
+    if (window.matchMedia("(max-width: 768px)").matches) return;
+    const cur = parseInt(drawer.style.width, 10);
+    if (cur >= COACH_MIN_WIDTH) drawer.style.width = `${clampCoachWidth(cur)}px`;
+  });
+})();
 document.querySelectorAll(".cdw-chip").forEach((chip) => {
   chip.addEventListener("click", () => sendCoachChat(chip.dataset.prompt || ""));
 });

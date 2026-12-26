@@ -29,9 +29,9 @@
   </script>
   <link rel="stylesheet" href="/styles.css?v=32" />
   <script src="/utils.js?v=1"></script>
-  <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <script src="/vendor/lightweight-charts-5.4.0.standalone.production.js"></script>
+  <script src="/vendor/marked-12.0.2.min.js"></script>
+  <script src="/vendor/dompurify-3.2.4.min.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -221,7 +221,14 @@
           <button type="button" class="ind-chip active" data-ind="markers" title="Show your BUY/SELL fills on chart">Fills</button>
           <button type="button" class="ind-chip ind-chip-coach" id="btn-explain-chart" title="Explain this chart in plain English">Explain</button>
         </div>
-        <div id="chart-container" class="chart-container"></div>
+        <div class="chart-stage">
+          <div id="chart-container" class="chart-container"></div>
+          <div id="chart-state-overlay" class="chart-state-overlay hidden" role="status" aria-live="polite">
+            <div class="chart-state-msg" id="chart-state-msg">Loading chart…</div>
+            <button type="button" class="btn-ghost hidden" id="chart-retry-btn">Retry chart</button>
+          </div>
+          <div id="chart-stale-badge" class="chart-stale-badge hidden" role="status"></div>
+        </div>
         <div id="rsi-wrap" class="rsi-wrap hidden">
           <div class="rsi-label mono">RSI (14) <b id="rsi-val">—</b> <span class="muted" style="font-weight:500;">· shown in synced lower pane</span></div>
         </div>

@@ -13,6 +13,9 @@ const state = {
   equitySeries: null,
   benchSeries: null,
   lastCandles: [],
+  lastCandlesKey: "",
+  candlesReqSeq: 0,
+  candlesAbort: null,
   activeInds: new Set(["markers"]),
   tagFilter: "",
   historyFilters: {
@@ -101,47 +104,92 @@ function getOwnedQty(sym) {
   return h ? h.qty : 0;
 }
 
+function setChartOverlay(message, showRetry = false) {
+  const overlay = $("chart-state-overlay");
+  const msgEl = $("chart-state-msg");
+  const retryBtn = $("chart-retry-btn");
+  if (!overlay || !msgEl) return;
+  if (!message) {
+    overlay.classList.add("hidden");
+    return;
+  }
+  msgEl.textContent = message;
+  if (retryBtn) retryBtn.classList.toggle("hidden", !showRetry);
+  overlay.classList.remove("hidden");
+}
+
+function setChartStaleBadge(message) {
+  const el = $("chart-stale-badge");
+  if (!el) return;
+  if (!message) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.textContent = message;
+  el.classList.remove("hidden");
+}
+
 function initChart() {
   const el = $("chart-container");
-  const isLight = document.documentElement.getAttribute("data-theme") === "light";
-  state.chart = LightweightCharts.createChart(el, {
-    layout: {
-      background: { color: "transparent" },
-      textColor: isLight ? "#475569" : "#94a3b8",
-    },
-    grid: {
-      vertLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
-      horzLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
-    },
-    rightPriceScale: { borderColor: isLight ? "#e2e8f0" : "#232c3f" },
-    timeScale: {
-      borderColor: isLight ? "#e2e8f0" : "#232c3f",
-      timeVisible: state.interval !== "day",
-    },
-    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
-  });
-  state.candleSeries = state.chart.addSeries(LightweightCharts.CandlestickSeries, {
-    upColor: "#10b981",
-    downColor: "#ef4444",
-    borderUpColor: "#10b981",
-    borderDownColor: "#ef4444",
-    wickUpColor: "#10b981",
-    wickDownColor: "#ef4444",
-  }, 0);
-  state.markersPlugin = LightweightCharts.createSeriesMarkers(state.candleSeries, []);
-  state.volumeSeries = state.chart.addSeries(LightweightCharts.HistogramSeries, {
-    priceFormat: { type: "volume" },
-    priceScaleId: "",
-  }, 0);
-  state.volumeSeries.priceScale().applyOptions({
-    scaleMargins: { top: 0.82, bottom: 0 },
-  });
+  if (!el) return false;
+  if (state.chart) return true;
+  if (typeof window.LightweightCharts === "undefined") {
+    setChartOverlay("Chart library failed to load. Portfolio, watchlist, and order ticket remain available.", true);
+    return false;
+  }
+  try {
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    state.chart = LightweightCharts.createChart(el, {
+      layout: {
+        background: { color: "transparent" },
+        textColor: isLight ? "#475569" : "#94a3b8",
+      },
+      grid: {
+        vertLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
+        horzLines: { color: isLight ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)" },
+      },
+      rightPriceScale: { borderColor: isLight ? "#e2e8f0" : "#232c3f" },
+      timeScale: {
+        borderColor: isLight ? "#e2e8f0" : "#232c3f",
+        timeVisible: state.interval !== "day",
+      },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+    });
+    state.candleSeries = state.chart.addSeries(LightweightCharts.CandlestickSeries, {
+      upColor: "#10b981",
+      downColor: "#ef4444",
+      borderUpColor: "#10b981",
+      borderDownColor: "#ef4444",
+      wickUpColor: "#10b981",
+      wickDownColor: "#ef4444",
+    }, 0);
+    state.markersPlugin = LightweightCharts.createSeriesMarkers(state.candleSeries, []);
+    state.volumeSeries = state.chart.addSeries(LightweightCharts.HistogramSeries, {
+      priceFormat: { type: "volume" },
+      priceScaleId: "",
+    }, 0);
+    state.volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.82, bottom: 0 },
+    });
 
-  new ResizeObserver(() => {
-    if (state.chart) {
-      state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => {
+        if (state.chart && el.clientWidth > 0 && el.clientHeight > 0) {
+          state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+        }
+      }).observe(el);
     }
-  }).observe(el);
+    setChartOverlay("");
+    return true;
+  } catch (err) {
+    state.chart = null;
+    state.candleSeries = null;
+    state.volumeSeries = null;
+    state.markersPlugin = null;
+    setChartOverlay(`Chart unavailable: ${err?.message || "initialization failed"}.`, true);
+    return false;
+  }
 }
 
 function calcSMA(candles, period) {
@@ -298,23 +346,49 @@ function renderIndicators() {
 }
 
 async function loadCandles() {
-  if (!state.chart) return;
+  if (!state.chart && !initChart()) return;
+  const reqSeq = ++state.candlesReqSeq;
+  if (state.candlesAbort) {
+    try { state.candlesAbort.abort(); } catch {}
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.candlesAbort = controller;
+  const key = `${state.activeSymbol}::${state.interval}`;
+  const hasMatchingData = state.lastCandlesKey === key && state.lastCandles.length > 0;
+  if (!hasMatchingData) {
+    setChartOverlay("Loading chart data…", false);
+    setChartStaleBadge("");
+  }
   try {
-    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(state.activeSymbol)}&interval=${state.interval}`);
+    const res = await fetch(
+      `/api/candles?symbol=${encodeURIComponent(state.activeSymbol)}&interval=${encodeURIComponent(state.interval)}`,
+      controller ? { signal: controller.signal } : undefined
+    );
     const data = await res.json();
+    if (reqSeq !== state.candlesReqSeq) return;
     if (!res.ok) {
       if (data?.auth_expired) {
         renderKiteBanner({
           ok: false,
           auth_expired: true,
-          message: data.error || "Kite session expired",
+          message: data.error || "Provider session expired",
           reauth_cmd: data.reauth_cmd || "kite auth login",
         });
       }
       throw new Error(data.error || "Failed to load candles");
     }
-    const candles = data.candles || [];
+    const candles = Array.isArray(data.candles) ? data.candles : [];
+    if (!candles.length) {
+      state.lastCandles = [];
+      state.lastCandlesKey = key;
+      state.candleSeries.setData([]);
+      state.volumeSeries.setData([]);
+      setChartStaleBadge("");
+      setChartOverlay(`No chart data available for ${state.activeSymbol}.`, true);
+      return;
+    }
     state.lastCandles = candles;
+    state.lastCandlesKey = key;
     state.candleSeries.setData(
       candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }))
     );
@@ -328,11 +402,26 @@ async function loadCandles() {
     state.chart.applyOptions({ timeScale: { timeVisible: state.interval !== "day" } });
     renderIndicators();
     state.chart.timeScale().fitContent();
+    setChartOverlay("");
+    setChartStaleBadge(data.stale ? "Stale chart data" : "");
     if (state.coachExplainOpen) fetchChartExplain();
   } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== state.candlesReqSeq) return;
     console.error("Candles error:", err);
+    if (hasMatchingData) {
+      setChartStaleBadge(`Stale — refresh failed: ${err?.message || "network error"}`);
+      setChartOverlay("");
+    } else {
+      setChartStaleBadge("");
+      setChartOverlay(`Unable to load chart: ${err?.message || "network error"}`, true);
+    }
   }
 }
+
+$("chart-retry-btn")?.addEventListener("click", async () => {
+  if (!state.chart && !initChart()) return;
+  await loadCandles();
+});
 
 function renderMarketStatus(ms) {
   const pill = $("market-pill");
@@ -372,9 +461,14 @@ function renderSymbolBreakdown() {
 function renderEquityCurve(bench) {
   const el = $("equity-chart-container");
   if (!el || !state.data) return;
+  if (typeof window.LightweightCharts === "undefined") {
+    el.textContent = "Equity chart unavailable (chart library not loaded).";
+    return;
+  }
   const snaps = state.data.snapshots || [];
   if (!snaps.length) return;
   const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  try {
   if (!state.equityChart) {
     state.equityChart = LightweightCharts.createChart(el, {
       layout: { background: { color: "transparent" }, textColor: isLight ? "#475569" : "#94a3b8" },
@@ -414,6 +508,9 @@ function renderEquityCurve(bench) {
     state.benchSeries.setData(bench.series.map((p) => ({ time: p.date, value: Number(p.bench_equity) })));
   }
   state.equityChart.timeScale().fitContent();
+  } catch (err) {
+    el.textContent = `Equity chart unavailable: ${err?.message || "render error"}`;
+  }
 }
 
 async function fetchBenchmark() {

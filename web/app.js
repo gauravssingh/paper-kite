@@ -703,17 +703,19 @@ function renderWatchlist() {
     const [ex, ts] = item.symbol.split(":");
     const row = document.createElement("div");
     row.className = `wl-item ${item.symbol === state.activeSymbol ? "active" : ""}`;
+    const priceText = item.ltp ? item.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 }) : "—";
+    const chgText = `${pnlSignPrefix(item.change)}${item.change >= 0 ? "+" : ""}${item.change_pct.toFixed(2)}%`;
     row.innerHTML = `
-      <div>
-        <div class="wl-sym">${escapeHtml(ts || "")}</div>
-        <div class="wl-ex">${escapeHtml(ex || "")}</div>
-      </div>
+      <button type="button" class="wl-select-btn" aria-pressed="${item.symbol === state.activeSymbol ? "true" : "false"}">
+        <span class="wl-sym">${escapeHtml(ts || "")}</span>
+        <span class="wl-ex">${escapeHtml(ex || "")}</span>
+      </button>
       <div style="display:flex;align-items:center;gap:6px;">
         <div class="wl-right mono">
-          <div class="wl-price">${item.ltp ? item.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 }) : "—"}</div>
-          <div class="wl-chg ${clsSign(item.change)}">${item.change >= 0 ? "+" : ""}${item.change_pct.toFixed(2)}%</div>
+          <div class="wl-price">${escapeHtml(priceText)}</div>
+          <div class="wl-chg ${clsSign(item.change)}">${escapeHtml(chgText)}</div>
         </div>
-        <button class="wl-del" title="Remove">×</button>
+        <button type="button" class="wl-del" title="Remove ${escapeHtml(item.symbol)}" aria-label="Remove ${escapeHtml(item.symbol)} from watchlist">×</button>
       </div>
     `;
     row.querySelector(".wl-del").addEventListener("click", async (e) => {
@@ -725,7 +727,7 @@ function renderWatchlist() {
       });
       await fetchState();
     });
-    row.addEventListener("click", () => selectSymbol(item.symbol));
+    row.querySelector(".wl-select-btn").addEventListener("click", () => selectSymbol(item.symbol));
     list.appendChild(row);
   });
 }
@@ -1447,8 +1449,12 @@ function activateBottomTab(tabName) {
   const targetTab = document.querySelector(`.tab[data-tab="${tabName}"]`);
   const targetBody = $(`tab-${tabName}`);
   if (!targetTab || !targetBody) return;
-  document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-  targetTab.classList.add("active");
+  document.querySelectorAll(".tab").forEach((t) => {
+    const active = t === targetTab;
+    t.classList.toggle("active", active);
+    t.setAttribute("aria-selected", active ? "true" : "false");
+    t.setAttribute("tabindex", active ? "0" : "-1");
+  });
   document.querySelectorAll(".tab-body").forEach((b) => b.classList.add("hidden"));
   targetBody.classList.remove("hidden");
 
@@ -1626,7 +1632,9 @@ function updateCoachModelLabel() {
   lbl.textContent = cfg ? `${cfg.llm_provider} · ${cfg.llm_model}` : "openrouter · deepseek/deepseek-chat";
 }
 
+let _coachLastFocused = null;
 function openCoachDrawer() {
+  _coachLastFocused = document.activeElement;
   updateCoachModelLabel();
   $("coach-drawer")?.classList.remove("hidden");
   $("coach-drawer-backdrop")?.classList.remove("hidden");
@@ -1636,6 +1644,10 @@ function openCoachDrawer() {
 function closeCoachDrawer() {
   $("coach-drawer")?.classList.add("hidden");
   $("coach-drawer-backdrop")?.classList.add("hidden");
+  if (_coachLastFocused && typeof _coachLastFocused.focus === "function") {
+    try { _coachLastFocused.focus(); } catch {}
+    _coachLastFocused = null;
+  }
 }
 
 function renderMarkdownSafe(text) {
@@ -2320,6 +2332,11 @@ function showWlMsg(msg, ok = true) {
 function hideSearchResults() {
   const box = $("wl-search-results");
   if (box) box.classList.add("hidden");
+  const input = $("symbol-input");
+  if (input) {
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
 }
 
 async function addAndSelectSymbol(sym) {
@@ -2438,9 +2455,28 @@ document.querySelectorAll("#tf-group button").forEach((btn) => {
   });
 });
 
+function bindTablistKeyboard(selector, onActivate) {
+  const tabs = Array.from(document.querySelectorAll(selector));
+  tabs.forEach((tab, idx) => {
+    tab.addEventListener("keydown", (e) => {
+      let nextIdx = idx;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      else return;
+      e.preventDefault();
+      const target = tabs[nextIdx];
+      target.focus();
+      onActivate(target);
+    });
+  });
+}
+
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => activateBottomTab(tab.dataset.tab));
 });
+bindTablistKeyboard(".tab", (t) => activateBottomTab(t.dataset.tab));
 
 $("btn-refresh").addEventListener("click", async () => {
   kiteBannerDismissed = false;
@@ -2846,7 +2882,10 @@ function closeSettingsModal(updateHash = true) {
 function switchSettingsTab(tab, updateHash = true) {
   const safeTab = VALID_SETTINGS_TABS.has(tab) ? tab : "general";
   document.querySelectorAll("#settings-tabs .stab").forEach((b) => {
-    b.classList.toggle("active", b.dataset.stab === safeTab);
+    const active = b.dataset.stab === safeTab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
   });
   document.querySelectorAll(".stab-pane").forEach((p) => {
     p.classList.toggle("hidden", p.id !== `stab-${safeTab}`);
@@ -2919,6 +2958,7 @@ $("settings-refresh").addEventListener("click", fetchSettingsStatus);
 document.querySelectorAll("#settings-tabs .stab").forEach((b) => {
   b.addEventListener("click", () => switchSettingsTab(b.dataset.stab));
 });
+bindTablistKeyboard("#settings-tabs .stab", (b) => switchSettingsTab(b.dataset.stab));
 $("mon-autorefresh").addEventListener("change", () => {
   if (document.body.getAttribute("data-page") === "settings") startSettingsPolling();
 });

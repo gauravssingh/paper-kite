@@ -136,8 +136,8 @@
       </div>
       <div class="wl-search-wrap" id="wl-search-wrap">
         <form class="add-symbol-form" id="add-symbol-form">
-          <input type="text" id="symbol-input" placeholder="Search or add (e.g. SILVER, SBIN)" autocomplete="off" />
-          <button type="submit" class="btn-sm" title="Add symbol">+</button>
+          <input type="text" id="symbol-input" placeholder="Search or add (e.g. SILVER, SBIN)" autocomplete="off" aria-label="Search or add symbol" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="wl-search-results" />
+          <button type="submit" class="btn-sm" title="Add symbol" aria-label="Add symbol to watchlist">+</button>
         </form>
         <div class="wl-search-results hidden" id="wl-search-results" role="listbox" aria-label="Matching instruments"></div>
         <div class="wl-msg hidden" id="wl-msg" role="status"></div>
@@ -240,12 +240,12 @@
       </div>
 
       <div class="panel bottom-panel">
-        <div class="tabs">
-          <button class="tab active" data-tab="holdings">Holdings (<span id="h-count">0</span>)</button>
-          <button class="tab" data-tab="pending">Pending (<span id="p-count">0</span>)</button>
-          <button class="tab" data-tab="history">Trade History (<span id="t-count">0</span>)</button>
-          <button class="tab" data-tab="account">Account</button>
-          <button class="tab tab-coach" data-tab="explain">Explain</button>
+        <div class="tabs" role="tablist" aria-label="Portfolio sections">
+          <button type="button" class="tab active" id="tab-btn-holdings" data-tab="holdings" role="tab" aria-selected="true" aria-controls="tab-holdings" tabindex="0">Holdings (<span id="h-count">0</span>)</button>
+          <button type="button" class="tab" id="tab-btn-pending" data-tab="pending" role="tab" aria-selected="false" aria-controls="tab-pending" tabindex="-1">Pending (<span id="p-count">0</span>)</button>
+          <button type="button" class="tab" id="tab-btn-history" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-history" tabindex="-1">Trade History (<span id="t-count">0</span>)</button>
+          <button type="button" class="tab" id="tab-btn-account" data-tab="account" role="tab" aria-selected="false" aria-controls="tab-account" tabindex="-1">Account</button>
+          <button type="button" class="tab tab-coach" id="tab-btn-explain" data-tab="explain" role="tab" aria-selected="false" aria-controls="tab-explain" tabindex="-1">Explain</button>
         </div>
 
         <div class="tab-body hidden" id="tab-explain" aria-live="polite">
@@ -1313,7 +1313,7 @@
 
   <!-- Co-Pilot Chat Drawer -->
   <div class="coach-drawer-backdrop hidden" id="coach-drawer-backdrop"></div>
-  <aside class="coach-drawer hidden" id="coach-drawer" aria-label="Coach chat">
+  <aside class="coach-drawer hidden" id="coach-drawer" role="dialog" aria-modal="true" aria-label="Trading Coach chat">
     <div class="cdw-resize-handle" id="cdw-resize-handle" title="Drag to resize"></div>
     <div class="cdw-head">
       <div>

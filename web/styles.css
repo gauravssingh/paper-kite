@@ -104,7 +104,81 @@ code, pre, .code-mono {
 .badge-short { display: none; }
 .chart-quick-actions { display: none; }
 .mobile-nav { display: none; }
-.table-scroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.mobile-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mobile-empty {
+  padding: 16px;
+  text-align: center;
+  font-size: 12.5px;
+}
+.m-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.m-card-total {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 700;
+}
+.mc-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.mc-sym {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--text);
+}
+.mc-side { font-size: 11px; margin-left: 4px; }
+.mc-sub { font-size: 11px; margin-top: 1px; }
+.mc-pnl { text-align: right; flex-shrink: 0; }
+.mc-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.mc-k {
+  display: block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.mc-v {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.mc-note { font-size: 11.5px; line-height: 1.35; }
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  position: relative;
+}
 
 /* Market status pill */
 .market-pill {
@@ -1693,9 +1767,24 @@ body[data-page="settings"] .settings-page { display: flex !important; }
     -webkit-overflow-scrolling: touch;
     white-space: nowrap;
     padding: 0 4px;
+    mask-image: linear-gradient(to right, black 90%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, black 90%, transparent 100%);
   }
   .tab { padding: 11px 12px; font-size: 12.5px; flex-shrink: 0; }
   .tab-body { padding: 6px 10px 12px; }
+  .table-scroll {
+    mask-image: linear-gradient(to right, black 92%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, black 92%, transparent 100%);
+  }
+  @media (max-width: 380px) {
+    .mc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ohlc-strip {
+      flex-wrap: wrap;
+      white-space: normal;
+      row-gap: 4px;
+      column-gap: 10px;
+    }
+  }
   .data-table-holdings { min-width: 680px; }
   .data-table-history { min-width: 680px; }
   .data-table-holdings th:first-child,

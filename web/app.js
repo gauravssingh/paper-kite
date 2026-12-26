@@ -38,22 +38,28 @@ function isMobileLayout() {
   return window.matchMedia("(max-width: 768px)").matches;
 }
 
+function resizeChartToContainer() {
+  if (!state.chart) return;
+  const el = $("chart-container");
+  if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+    state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+    state.chart.timeScale().fitContent();
+  }
+}
+
 function setMobileView(view) {
   if (document.body.getAttribute("data-page") === "settings") {
     closeSettingsModal();
   }
   document.body.setAttribute("data-mobile-view", view);
   document.querySelectorAll(".mnav-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === view);
+    const active = btn.dataset.view === view;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   if (view === "chart" && state.chart) {
-    requestAnimationFrame(() => {
-      const el = $("chart-container");
-      if (el && el.clientWidth > 0 && el.clientHeight > 0) {
-        state.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
-        state.chart.timeScale().fitContent();
-      }
-    });
+    requestAnimationFrame(resizeChartToContainer);
   }
   if (isMobileLayout()) {
     const ws = document.querySelector(".workspace");
@@ -61,6 +67,21 @@ function setMobileView(view) {
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 }
+
+window.addEventListener("orientationchange", () => {
+  setTimeout(resizeChartToContainer, 120);
+});
+window.addEventListener("resize", () => {
+  if (document.body.getAttribute("data-mobile-view") === "chart" || !isMobileLayout()) {
+    resizeChartToContainer();
+  }
+});
+window.matchMedia("(max-width: 768px)").addEventListener("change", () => {
+  if (state.data) {
+    renderHoldings();
+    renderHistory();
+  }
+});
 
 const {
   escapeHtml,
@@ -734,11 +755,80 @@ function renderActiveHeader() {
   }
 }
 
+function bindSellButtons(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-sell]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectSymbol(btn.dataset.sell);
+      setSide("SELL");
+      $("order-qty").value = btn.dataset.qty;
+      applyQtyValidation($("order-qty"), $("order-qty-error"), $("btn-submit"));
+      scheduleEstimate();
+      if (isMobileLayout()) setMobileView("trade");
+    });
+  });
+}
+
 function renderHoldings() {
   const holdings = state.data.holdings;
   const eq = Number(state.data.summary.total_equity) || 0;
   $("h-count").textContent = holdings.length;
   const tbody = $("holdings-tbody");
+  const cards = $("holdings-cards");
+  const tableWrap = tbody ? tbody.closest(".table-scroll") : null;
+  const mobile = isMobileLayout();
+
+  if (mobile && cards) {
+    if (tableWrap) tableWrap.classList.add("hidden");
+    cards.classList.remove("hidden");
+    if (!holdings.length) {
+      cards.innerHTML = `<div class="muted mobile-empty">No open paper holdings yet. Place a simulated BUY from Trade.</div>`;
+      return;
+    }
+    const s = state.data.summary;
+    const totCls = clsSign(s.unrealized_pnl);
+    const totPct = Number(s.invested) > 0 ? (Number(s.unrealized_pnl) / Number(s.invested)) * 100 : 0;
+    cards.innerHTML =
+      holdings
+        .map((h) => {
+          const wt = eq > 0 ? (Number(h.current_value) / eq) * 100 : 0;
+          const cls = clsSign(h.pnl);
+          const symEsc = escapeHtml(h.symbol);
+          const nameEsc = h.name ? `<div class="mc-sub muted">${escapeHtml(h.name)}</div>` : "";
+          return `
+          <article class="m-card">
+            <div class="mc-top">
+              <div>
+                <div class="mc-sym">${symEsc}</div>
+                ${nameEsc}
+              </div>
+              <div class="mc-pnl">
+                <span class="pnl-pill ${cls}">${pnlSignPrefix(h.pnl)}${fmtINR(h.pnl, true)} (${h.pnl_pct >= 0 ? "+" : ""}${Number(h.pnl_pct).toFixed(2)}%)</span>
+              </div>
+            </div>
+            <div class="mc-grid mono">
+              <div><span class="mc-k">Qty</span><span class="mc-v">${escapeHtml(h.qty)}</span></div>
+              <div><span class="mc-k">Avg</span><span class="mc-v">₹${Number(h.avg_price).toFixed(2)}</span></div>
+              <div><span class="mc-k">LTP</span><span class="mc-v">₹${Number(h.ltp).toFixed(2)}</span></div>
+              <div><span class="mc-k">Value</span><span class="mc-v">${fmtINR(h.current_value)}</span></div>
+            </div>
+            <div class="mc-foot">
+              <span class="muted mono">Weight ${wt.toFixed(1)}% · Cost ${fmtINR(h.invested)}</span>
+              <button type="button" class="btn-mini" data-sell="${symEsc}" data-qty="${escapeHtml(h.qty)}">Sell</button>
+            </div>
+          </article>`;
+        })
+        .join("") +
+      `<div class="m-card m-card-total">
+        <span class="mc-k">Total Open Holdings</span>
+        <span class="pnl-pill ${totCls}">${pnlSignPrefix(s.unrealized_pnl)}${fmtINR(s.unrealized_pnl, true)} (${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%)</span>
+      </div>`;
+    bindSellButtons(cards);
+    return;
+  }
+
+  if (cards) cards.classList.add("hidden");
+  if (tableWrap) tableWrap.classList.remove("hidden");
   if (!holdings.length) {
     tbody.innerHTML = `<tr><td colspan="9" class="muted" style="padding:16px;text-align:center;">No open paper holdings yet. Place a simulated BUY on the right.</td></tr>`;
     return;
@@ -747,22 +837,23 @@ function renderHoldings() {
     .map((h) => {
       const wt = eq > 0 ? (Number(h.current_value) / eq) * 100 : 0;
       const cls = clsSign(h.pnl);
+      const symEsc = escapeHtml(h.symbol);
       return `
       <tr>
-        <td><b>${h.symbol}</b></td>
+        <td><b>${symEsc}</b></td>
         <td>
           <div class="weight-cell mono">
             <div class="weight-bar"><div class="weight-fill" style="width:${Math.min(100, wt).toFixed(1)}%"></div></div>
             <span class="muted">${wt.toFixed(1)}%</span>
           </div>
         </td>
-        <td class="num">${h.qty}</td>
-        <td class="num">${h.avg_price.toFixed(2)}</td>
-        <td class="num">${h.ltp.toFixed(2)}</td>
+        <td class="num">${escapeHtml(h.qty)}</td>
+        <td class="num">${Number(h.avg_price).toFixed(2)}</td>
+        <td class="num">${Number(h.ltp).toFixed(2)}</td>
         <td class="num">${fmtINR(h.invested)}</td>
         <td class="num">${fmtINR(h.current_value)}</td>
-        <td class="num"><span class="pnl-pill ${cls}">${fmtINR(h.pnl, true)} (${h.pnl_pct >= 0 ? "+" : ""}${h.pnl_pct.toFixed(2)}%)</span></td>
-        <td class="num"><button class="btn-mini" data-sell="${h.symbol}" data-qty="${h.qty}">Sell</button></td>
+        <td class="num"><span class="pnl-pill ${cls}">${pnlSignPrefix(h.pnl)}${fmtINR(h.pnl, true)} (${h.pnl_pct >= 0 ? "+" : ""}${Number(h.pnl_pct).toFixed(2)}%)</span></td>
+        <td class="num"><button type="button" class="btn-mini" data-sell="${symEsc}" data-qty="${escapeHtml(h.qty)}">Sell</button></td>
       </tr>`;
     })
     .join("");
@@ -775,18 +866,10 @@ function renderHoldings() {
       <td colspan="5">Total Open Holdings</td>
       <td class="num">${fmtINR(s.invested)}</td>
       <td class="num">${fmtINR(s.holdings_value)}</td>
-      <td class="num"><span class="pnl-pill ${totCls}">${fmtINR(s.unrealized_pnl, true)} (${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%)</span></td>
+      <td class="num"><span class="pnl-pill ${totCls}">${pnlSignPrefix(s.unrealized_pnl)}${fmtINR(s.unrealized_pnl, true)} (${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%)</span></td>
       <td></td>
     </tr>`;
-  tbody.querySelectorAll("[data-sell]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      selectSymbol(btn.dataset.sell);
-      setSide("SELL");
-      $("order-qty").value = btn.dataset.qty;
-      scheduleEstimate();
-      if (isMobileLayout()) setMobileView("trade");
-    });
-  });
+  bindSellButtons(tbody);
 }
 
 function renderHistory() {
@@ -839,6 +922,50 @@ function renderHistory() {
   }
 
   const tbody = $("history-tbody");
+  const cards = $("history-cards");
+  const tableWrap = tbody ? tbody.closest(".table-scroll") : null;
+  const mobile = isMobileLayout();
+
+  if (mobile && cards) {
+    if (tableWrap) tableWrap.classList.add("hidden");
+    cards.classList.remove("hidden");
+    if (!trades.length) {
+      cards.innerHTML = `<div class="muted mobile-empty">${hasFilter ? "No trades match the selected filters." : "No simulated trades yet."}</div>`;
+      return;
+    }
+    cards.innerHTML = trades
+      .map((t) => {
+        const sideCls = t.side === "BUY" ? "pos" : "neg";
+        const realHtml = t.side === "SELL"
+          ? `<span class="${clsSign(t.realized_pnl)}">${pnlSignPrefix(t.realized_pnl)}${fmtINR(t.realized_pnl, true)}</span>`
+          : "—";
+        const tsEsc = escapeHtml(String(t.timestamp || "").replace("T", " ").slice(0, 16));
+        const bdHtml = t.backdated ? ` <span class="tag-chip">BD</span>` : "";
+        const tagHtml = t.tag ? `<span class="tag-chip">${escapeHtml(t.tag)}</span>` : "";
+        return `
+        <article class="m-card">
+          <div class="mc-top">
+            <div>
+              <div class="mc-sym">${escapeHtml(t.symbol)} <span class="${sideCls} mc-side">${escapeHtml(t.side)}</span>${bdHtml}</div>
+              <div class="mc-sub muted mono">${tsEsc}</div>
+            </div>
+            ${tagHtml}
+          </div>
+          <div class="mc-grid mono">
+            <div><span class="mc-k">Qty</span><span class="mc-v">${escapeHtml(t.qty)}</span></div>
+            <div><span class="mc-k">Price</span><span class="mc-v">₹${Number(t.price).toFixed(2)}</span></div>
+            <div><span class="mc-k">Charges</span><span class="mc-v">₹${Number(t.charges).toFixed(2)}</span></div>
+            <div><span class="mc-k">Realized</span><span class="mc-v">${realHtml}</span></div>
+          </div>
+          ${t.note ? `<div class="mc-note muted">${escapeHtml(t.note)}</div>` : ""}
+        </article>`;
+      })
+      .join("");
+    return;
+  }
+
+  if (cards) cards.classList.add("hidden");
+  if (tableWrap) tableWrap.classList.remove("hidden");
   if (!trades.length) {
     tbody.innerHTML = `<tr><td colspan="10" class="muted" style="padding:16px;text-align:center;">${hasFilter ? "No trades match the selected filters." : "No simulated trades yet."}</td></tr>`;
     return;

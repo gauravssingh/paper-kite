@@ -439,15 +439,15 @@ function renderPendingOrders() {
     .map(
       (o) => `
       <tr>
-        <td class="muted">${o.id}</td>
+        <td class="muted">${escapeHtml(o.id)}</td>
         <td><span class="tag-chip">${escapeHtml(o.order_type)}</span></td>
         <td class="${o.side === "BUY" ? "pos" : "neg"}"><b>${escapeHtml(o.side)}</b></td>
         <td><b>${escapeHtml(o.symbol)}</b></td>
-        <td class="num">${o.qty}</td>
+        <td class="num">${escapeHtml(o.qty)}</td>
         <td class="num">${Number(o.price).toFixed(2)}</td>
         <td class="num">${o.ltp ? Number(o.ltp).toFixed(2) : "—"}</td>
         <td>${o.tag ? `<span class="tag-chip">${escapeHtml(o.tag)}</span>` : "—"}</td>
-        <td class="num"><button class="btn-mini" data-cancel-pending="${o.id}">Cancel</button></td>
+        <td class="num"><button class="btn-mini" data-cancel-pending="${escapeHtml(o.id)}">Cancel</button></td>
       </tr>`
     )
     .join("");
@@ -567,8 +567,8 @@ function renderWatchlist() {
     row.className = `wl-item ${item.symbol === state.activeSymbol ? "active" : ""}`;
     row.innerHTML = `
       <div>
-        <div class="wl-sym">${ts}</div>
-        <div class="wl-ex">${ex}</div>
+        <div class="wl-sym">${escapeHtml(ts || "")}</div>
+        <div class="wl-ex">${escapeHtml(ex || "")}</div>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
         <div class="wl-right mono">
@@ -735,11 +735,11 @@ function renderHistory() {
       const bdHtml = t.backdated ? ` <span class="tag-chip" title="Backdated investment">BD</span>` : "";
       return `
         <tr>
-          <td class="muted">${t.id}</td>
-          <td class="mono muted">${t.timestamp.replace("T", " ").slice(0, 19)}${bdHtml}</td>
-          <td class="${sideCls}"><b>${t.side}</b></td>
+          <td class="muted">${escapeHtml(t.id)}</td>
+          <td class="mono muted">${escapeHtml(String(t.timestamp || "").replace("T", " ").slice(0, 19))}${bdHtml}</td>
+          <td class="${sideCls}"><b>${escapeHtml(t.side)}</b></td>
           <td>${escapeHtml(t.symbol)}</td>
-          <td class="num">${t.qty}</td>
+          <td class="num">${escapeHtml(t.qty)}</td>
           <td class="num">${Number(t.price).toFixed(2)}</td>
           <td class="num">${Number(t.charges).toFixed(2)}</td>
           <td class="num">${real}</td>
@@ -1075,7 +1075,7 @@ function renderKiteBanner(kiteStatus) {
   if (kiteStatus.auth_expired) {
     const cmd = kiteStatus.reauth_cmd || "kite auth login";
     titleEl.textContent = "Kite session expired";
-    msgEl.innerHTML = `Live quotes are paused. Run <code>${cmd}</code> in your terminal, then retry.`;
+    msgEl.innerHTML = `Live quotes are paused. Run <code>${escapeHtml(cmd)}</code> in your terminal, then retry.`;
     copyBtn.classList.remove("hidden");
   } else {
     titleEl.textContent = "Kite data unavailable";

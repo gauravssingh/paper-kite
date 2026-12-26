@@ -16,6 +16,7 @@ import datetime as dt
 import html
 import io
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -1291,6 +1292,26 @@ def _handle_mcp_settings_action(body: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("action must be 'restart', 'probe', or 'update_config'.")
 
 
+def _require_finite_number(val: Any, label: str, *, min_val: float | None = None) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"Invalid backup: {label} must be a finite number.")
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid backup: {label} must be a finite number.") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"Invalid backup: {label} must be finite (no NaN/Infinity).")
+    if min_val is not None and num < min_val:
+        raise ValueError(f"Invalid backup: {label} must be >= {min_val}.")
+    return num
+
+
+def _require_pos_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"Invalid backup: {label} must be a positive integer.")
+    return val
+
+
 def _validate_backup_ledger(obj: Any) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ValueError("Backup file must be a JSON object.")
@@ -1298,17 +1319,104 @@ def _validate_backup_ledger(obj: Any) -> dict[str, Any]:
     for key in required:
         if key not in obj:
             raise ValueError(f"Invalid backup: missing required field '{key}'.")
-    starting_cash = float(obj["starting_cash"])
-    cash = float(obj["cash"])
-    if starting_cash <= 0 or cash < 0:
-        raise ValueError("Invalid backup: cash values out of range.")
+    starting_cash = _require_finite_number(obj["starting_cash"], "starting_cash")
+    cash = _require_finite_number(obj["cash"], "cash", min_val=0.0)
+    if starting_cash <= 0:
+        raise ValueError("Invalid backup: starting_cash must be > 0.")
     if not isinstance(obj["holdings"], dict) or not isinstance(obj["trades"], list):
         raise ValueError("Invalid backup: holdings must be an object and trades must be a list.")
+
+    clean_holdings: dict[str, dict[str, Any]] = {}
+    for raw_sym, pos in obj["holdings"].items():
+        sym = paper.normalize_symbol(str(raw_sym))
+        if not isinstance(pos, dict):
+            raise ValueError(f"Invalid backup: holding '{sym}' must be an object.")
+        qty = _require_pos_int(pos.get("qty"), f"holdings[{sym}].qty")
+        avg_price = _require_finite_number(pos.get("avg_price"), f"holdings[{sym}].avg_price", min_val=0.0)
+        clean_pos = dict(pos)
+        clean_pos["qty"] = qty
+        clean_pos["avg_price"] = round(avg_price, 4)
+        clean_holdings[sym] = clean_pos
+
+    clean_trades: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for idx, t in enumerate(obj["trades"]):
+        if not isinstance(t, dict):
+            raise ValueError(f"Invalid backup: trades[{idx}] must be an object.")
+        sym = paper.normalize_symbol(str(t.get("symbol", "")))
+        side = str(t.get("side", "")).upper()
+        if side not in ("BUY", "SELL"):
+            raise ValueError(f"Invalid backup: trades[{idx}].side must be BUY or SELL.")
+        qty = _require_pos_int(t.get("qty"), f"trades[{idx}].qty")
+        price = _require_finite_number(t.get("price"), f"trades[{idx}].price", min_val=0.0)
+        gross = _require_finite_number(t.get("gross", price * qty), f"trades[{idx}].gross", min_val=0.0)
+        charges = _require_finite_number(t.get("charges", 0.0), f"trades[{idx}].charges", min_val=0.0)
+        net = _require_finite_number(t.get("net", 0.0), f"trades[{idx}].net")
+        realized = _require_finite_number(t.get("realized_pnl", 0.0), f"trades[{idx}].realized_pnl")
+        tid = t.get("id")
+        if tid is not None:
+            tid = _require_pos_int(tid, f"trades[{idx}].id")
+            if tid in seen_ids:
+                raise ValueError(f"Invalid backup: duplicate trade id {tid}.")
+            seen_ids.add(tid)
+        ts = t.get("timestamp")
+        if ts is not None and not isinstance(ts, str):
+            raise ValueError(f"Invalid backup: trades[{idx}].timestamp must be a string.")
+        ct = dict(t)
+        ct["symbol"] = sym
+        ct["side"] = side
+        ct["qty"] = qty
+        ct["price"] = round(price, 2)
+        ct["gross"] = round(gross, 2)
+        ct["charges"] = round(charges, 2)
+        ct["net"] = round(net, 2)
+        ct["realized_pnl"] = round(realized, 2)
+        clean_trades.append(ct)
+
+    if "pending_orders" in obj:
+        if not isinstance(obj["pending_orders"], list):
+            raise ValueError("Invalid backup: pending_orders must be a list.")
+        for idx, o in enumerate(obj["pending_orders"]):
+            if not isinstance(o, dict):
+                raise ValueError(f"Invalid backup: pending_orders[{idx}] must be an object.")
+            paper.normalize_symbol(str(o.get("symbol", "")))
+            side = str(o.get("side", "")).upper()
+            if side not in ("BUY", "SELL"):
+                raise ValueError(f"Invalid backup: pending_orders[{idx}].side must be BUY or SELL.")
+            _require_pos_int(o.get("qty"), f"pending_orders[{idx}].qty")
+            _require_finite_number(o.get("price"), f"pending_orders[{idx}].price", min_val=0.0)
+
+    if "watchlist" in obj:
+        if not isinstance(obj["watchlist"], list):
+            raise ValueError("Invalid backup: watchlist must be a list.")
+        clean_wl = [paper.normalize_symbol(str(s)) for s in obj["watchlist"]]
+    else:
+        clean_wl = None
+
+    if "profile" in obj and obj["profile"] is not None and not isinstance(obj["profile"], dict):
+        raise ValueError("Invalid backup: profile must be an object.")
+
+    for snap_key in ("snapshots", "equity_snapshots"):
+        if snap_key in obj:
+            snaps = obj[snap_key]
+            if not isinstance(snaps, list):
+                raise ValueError(f"Invalid backup: {snap_key} must be a list.")
+            for idx, s in enumerate(snaps):
+                if not isinstance(s, dict):
+                    raise ValueError(f"Invalid backup: {snap_key}[{idx}] must be an object.")
+                for k, v in s.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)):
+                        raise ValueError(f"Invalid backup: {snap_key}[{idx}].{k} must be finite.")
+
     restored = dict(obj)
     restored["starting_cash"] = round(starting_cash, 2)
     restored["cash"] = round(cash, 2)
-    restored["realized_pnl"] = round(float(obj.get("realized_pnl", 0.0)), 2)
-    restored["total_charges"] = round(float(obj.get("total_charges", 0.0)), 2)
+    restored["realized_pnl"] = round(_require_finite_number(obj.get("realized_pnl", 0.0), "realized_pnl"), 2)
+    restored["total_charges"] = round(_require_finite_number(obj.get("total_charges", 0.0), "total_charges", min_val=0.0), 2)
+    restored["holdings"] = clean_holdings
+    restored["trades"] = clean_trades
+    if clean_wl is not None:
+        restored["watchlist"] = clean_wl
     return restored
 
 
@@ -1367,6 +1475,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+
     def _send_json(
         self,
         code: int,
@@ -1380,6 +1493,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         for c in cookies or ():
@@ -1392,6 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         for c in cookies or ():
             self.send_header("Set-Cookie", c)
         self.end_headers()
@@ -1402,6 +1517,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Location", location)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
+        self._send_security_headers()
         for c in cookies or ():
             self.send_header("Set-Cookie", c)
         self.end_headers()
@@ -2133,9 +2249,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/backup/restore":
                 restored = _validate_backup_ledger(body)
+                backup_name = None
                 with _lock:
+                    if paper.LEDGER_PATH.exists():
+                        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+                        backup_path = paper.LEDGER_PATH.with_name(f"paper_ledger.pre-restore-{stamp}.json")
+                        shutil.copy2(paper.LEDGER_PATH, backup_path)
+                        backup_name = backup_path.name
                     paper.save_ledger(restored)
-                self._send_json(200, {"ok": True, "trades": len(restored.get("trades", []))})
+                self._send_json(
+                    200,
+                    {"ok": True, "trades": len(restored.get("trades", [])), "backup": backup_name},
+                )
                 return
             if path == "/api/setup/complete":
                 name = str(body.get("name") or "").strip()[:60]

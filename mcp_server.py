@@ -797,12 +797,16 @@ class _McpHttpAuthWrapper:
         secret_path_token: str = "",
         public_host: str = "",
         rate_limit_per_min: int = 60,
+        trust_cf_proxy: bool = False,
+        max_rate_limit_entries: int = 4096,
     ) -> None:
         self.inner = inner_app
         self.bearer_token = bearer_token.strip()
         self.secret_path_token = (secret_path_token or bearer_token).strip()
         self.public_host = public_host.strip().lower().split(":", 1)[0]
         self.rate_limit_per_min = max(1, int(rate_limit_per_min))
+        self.trust_cf_proxy = bool(trust_cf_proxy)
+        self.max_rate_limit_entries = max(64, int(max_rate_limit_entries))
         self._hits: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
         self._rate_lock = threading.Lock()
 
@@ -810,6 +814,13 @@ class _McpHttpAuthWrapper:
         now = time.monotonic()
         cutoff = now - 60.0
         with self._rate_lock:
+            if len(self._hits) >= self.max_rate_limit_entries and ip not in self._hits:
+                stale = [k for k, d in self._hits.items() if not d or d[-1] < cutoff]
+                for k in stale:
+                    del self._hits[k]
+                if len(self._hits) >= self.max_rate_limit_entries:
+                    oldest_key = min(self._hits, key=lambda k: self._hits[k][-1] if self._hits[k] else 0.0)
+                    del self._hits[oldest_key]
             dq = self._hits[ip]
             while dq and dq[0] < cutoff:
                 dq.popleft()
@@ -863,7 +874,8 @@ class _McpHttpAuthWrapper:
 
         client_ip = (
             headers.get("cf-connecting-ip")
-            or (scope.get("client")[0] if scope.get("client") else "unknown")
+            if self.trust_cf_proxy and headers.get("cf-connecting-ip")
+            else (scope.get("client")[0] if scope.get("client") else "unknown")
         )
         if not self._allow_ip(client_ip):
             await self._send_json(send, 429, {"error": "Rate limit exceeded"})
@@ -881,17 +893,19 @@ class _McpHttpAuthWrapper:
             await self.inner(rewritten, receive, send)
             return
 
-        # Route 2: Bearer-token /mcp (for Claude Code, Cursor, Antigravity, HTTP clients)
+        # Route 2: Bearer-token /mcp (fail closed when bearer token is not configured)
         if path == "/mcp":
-            if self.bearer_token:
-                auth = headers.get("authorization", "")
-                if not auth.lower().startswith("bearer "):
-                    await self._send_json(send, 401, {"error": "Missing bearer token"})
-                    return
-                provided = auth[7:].strip()
-                if not hmac.compare_digest(provided, self.bearer_token):
-                    await self._send_json(send, 401, {"error": "Invalid bearer token"})
-                    return
+            if not self.bearer_token:
+                await self._send_json(send, 401, {"error": "MCP HTTP authentication is not configured"})
+                return
+            auth = headers.get("authorization", "")
+            if not auth.lower().startswith("bearer "):
+                await self._send_json(send, 401, {"error": "Missing bearer token"})
+                return
+            provided = auth[7:].strip()
+            if not hmac.compare_digest(provided, self.bearer_token):
+                await self._send_json(send, 401, {"error": "Invalid bearer token"})
+                return
             await self.inner(scope, receive, send)
             return
 
@@ -904,6 +918,7 @@ def build_http_app(
     secret_path_token: str | None = None,
     public_host: str | None = None,
     rate_limit_per_min: int | None = None,
+    trust_cf_proxy: bool | None = None,
 ) -> _McpHttpAuthWrapper:
     """Build the authenticated Streamable HTTP ASGI app (safe behind Cloudflare Tunnel)."""
     load_mcp_env_file()
@@ -921,6 +936,11 @@ def build_http_app(
         if rate_limit_per_min is None
         else rate_limit_per_min
     )
+    trust_cf = (
+        os.environ.get("PAPER_KITE_MCP_TRUST_CF_PROXY", "").strip().lower() in ("1", "true", "yes")
+        if trust_cf_proxy is None
+        else bool(trust_cf_proxy)
+    )
     inner = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -932,6 +952,7 @@ def build_http_app(
         secret_path_token=secret,
         public_host=pub_host,
         rate_limit_per_min=rate_lim,
+        trust_cf_proxy=trust_cf,
     )
 
 

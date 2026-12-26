@@ -4,7 +4,7 @@ services:
     container_name: paper-kite
     restart: unless-stopped
     ports:
-      - "8795:8795"
+      - "${PAPER_BIND_IP:-127.0.0.1}:${PAPER_PORT:-8795}:8795"
     env_file:
       - path: .env
         required: false

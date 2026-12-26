@@ -9,8 +9,10 @@ structured context.
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 import json
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -746,21 +748,52 @@ class CoachLLMError(RuntimeError):
     """Raised when the configured LLM backend fails or is missing credentials."""
 
 
+def _validate_llm_url(url: str, *, allow_private: bool = False) -> str:
+    """Reject unsafe LLM base URLs (non-http(s), credentials, metadata/link-local, or private IPs for remote providers)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise CoachLLMError(f"Unsupported LLM URL scheme '{parsed.scheme}'. Use http or https.")
+    if parsed.username or parsed.password:
+        raise CoachLLMError("LLM URL must not contain embedded credentials.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise CoachLLMError("LLM URL must include a hostname.")
+    if host in ("metadata.google.internal", "metadata.goog"):
+        raise CoachLLMError("LLM URL host is not allowed.")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise CoachLLMError(f"LLM URL IP address '{ip}' is not allowed.")
+        if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
+            raise CoachLLMError(f"Remote LLM provider URL must not target private/loopback IP '{ip}'.")
+    elif not allow_private and host in ("localhost", "localhost.localdomain"):
+        raise CoachLLMError("Remote LLM provider URL must not target localhost.")
+    return url
+
+
 def _normalize_chat_url(provider: str, base_url: str) -> str:
     raw = (base_url or "").strip().rstrip("/")
     if not raw:
         return DEFAULT_PROVIDER_URLS.get(provider, DEFAULT_PROVIDER_URLS["openrouter"])
     if provider == "anthropic":
         if raw.endswith("/messages"):
-            return raw
-        if raw.endswith("/v1"):
-            return f"{raw}/messages"
-        return raw
-    if raw.endswith("/chat/completions"):
-        return raw
-    if raw.endswith("/v1"):
-        return f"{raw}/chat/completions"
-    return f"{raw}/v1/chat/completions"
+            url = raw
+        elif raw.endswith("/v1"):
+            url = f"{raw}/messages"
+        else:
+            url = raw
+    elif raw.endswith("/chat/completions"):
+        url = raw
+    elif raw.endswith("/v1"):
+        url = f"{raw}/chat/completions"
+    else:
+        url = f"{raw}/v1/chat/completions"
+    return _validate_llm_url(url, allow_private=(provider == "local"))
 
 
 def _models_url_from_base(base_url: str) -> str:
@@ -790,8 +823,21 @@ def discover_local_models(custom_base_url: str = "", timeout: float = 1.5) -> li
 
     results: list[dict[str, Any]] = []
     for name, base in targets:
-        models_url = _models_url_from_base(base)
-        chat_url = _normalize_chat_url("local", base)
+        try:
+            models_url = _validate_llm_url(_models_url_from_base(base), allow_private=True)
+            chat_url = _normalize_chat_url("local", base)
+        except CoachLLMError as exc:
+            results.append(
+                {
+                    "name": name,
+                    "base_url": base,
+                    "chat_url": "",
+                    "reachable": False,
+                    "models": [],
+                    "error": str(exc),
+                }
+            )
+            continue
         try:
             resp = requests.get(models_url, timeout=timeout)
             if resp.status_code >= 400:

@@ -89,10 +89,17 @@ def run_kite_json(args: list[str]) -> Any:
         raise KiteCLIError(f"error: could not parse kite JSON output: {exc}\n{proc.stdout}") from exc
 
 
+def _should_use_provider_override() -> bool:
+    mode = os.environ.get("PAPER_DATA_PROVIDER", "").strip().lower()
+    return mode in ("yahoo", "demo", "auto")
+
+
 def fetch_ltps(symbols: list[str]) -> dict[str, float]:
     if not symbols:
         return {}
     norm = [normalize_symbol(s) for s in symbols]
+    if _should_use_provider_override():
+        return get_market_provider().fetch_ltps(norm)
     data = run_kite_json(["market", "ltp", *norm])
     result: dict[str, float] = {}
     for s in norm:
@@ -105,6 +112,8 @@ def fetch_ltps(symbols: list[str]) -> dict[str, float]:
 
 def fetch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
     norm = [normalize_symbol(s) for s in symbols]
+    if _should_use_provider_override():
+        return get_market_provider().fetch_quotes(norm)
     return run_kite_json(["market", "quote", *norm])
 
 
@@ -116,6 +125,8 @@ def get_market_provider() -> Any:
 
 
 def fetch_charges(symbol: str, side: str, qty: int, price: float) -> dict[str, Any]:
+    if _should_use_provider_override():
+        return get_market_provider().fetch_charges(normalize_symbol(symbol), side, qty, price)
     exchange, tradingsymbol = split_symbol(symbol)
     order_obj = {
         "order_id": "paper-1",
@@ -146,7 +157,34 @@ def default_ledger(starting_cash: float) -> dict[str, Any]:
     }
 
 
+def get_storage_backend() -> str:
+    mode = os.environ.get("PAPER_STORAGE_BACKEND", "json").strip().lower()
+    return "sqlite" if mode == "sqlite" else "json"
+
+
+def _sqlite_db_path() -> Path:
+    return LEDGER_PATH.with_suffix(".db")
+
+
 def load_ledger() -> dict[str, Any]:
+    if get_storage_backend() == "sqlite":
+        import storage
+
+        store = storage.LedgerStore(_sqlite_db_path())
+        if not store.has_account():
+            if LEDGER_PATH.exists():
+                report = store.migrate_from_json(LEDGER_PATH, backup=True)
+                print(
+                    f"Migrated {report['trades']} trades to SQLite at {report['db_path']} "
+                    f"(backup: {report['backup_path']})"
+                )
+            else:
+                ledger = default_ledger(DEFAULT_CASH)
+                store.save_ledger(ledger)
+                print(f"Initialized new SQLite paper account with ₹{DEFAULT_CASH:,.2f} at {_sqlite_db_path()}")
+                return ledger
+        return store.load_ledger()
+
     if not LEDGER_PATH.exists():
         ledger = default_ledger(DEFAULT_CASH)
         save_ledger(ledger)
@@ -157,7 +195,13 @@ def load_ledger() -> dict[str, Any]:
 
 
 def save_ledger(ledger: dict[str, Any]) -> None:
-    """Atomically write the ledger JSON via temp file + fsync + os.replace."""
+    """Atomically persist the ledger (JSON temp+fsync+replace, or SQLite transaction)."""
+    if get_storage_backend() == "sqlite":
+        import storage
+
+        storage.LedgerStore(_sqlite_db_path()).save_ledger(ledger)
+        return
+
     LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(LEDGER_PATH.parent),
@@ -621,6 +665,22 @@ def cmd_history(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_migrate_sqlite(args: argparse.Namespace) -> None:
+    import storage
+
+    src = Path(args.source) if args.source else LEDGER_PATH
+    dst = Path(args.db) if args.db else src.with_suffix(".db")
+    store = storage.LedgerStore(dst)
+    report = store.migrate_from_json(src, backup=True)
+    print(f"SQLite migration complete: {report['db_path']}")
+    print(f"  Trades:    {report['trades']}")
+    print(f"  Holdings:  {report['holdings']}")
+    print(f"  Snapshots: {report['snapshots']}")
+    if report.get("backup_path"):
+        print(f"  Backup:    {report['backup_path']}")
+    print("Set PAPER_STORAGE_BACKEND=sqlite to activate the SQLite backend.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Local paper-trading simulator using read-only Zerodha Kite CLI data."
@@ -663,6 +723,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist = sub.add_parser("history", help="Show trade journal / history")
     p_hist.add_argument("--limit", type=int, help="Show last N trades")
     p_hist.set_defaults(func=cmd_history)
+
+    p_mig = sub.add_parser("migrate-sqlite", help="Safely migrate paper_ledger.json to SQLite")
+    p_mig.add_argument("--source", help="Path to source JSON ledger (defaults to LEDGER_PATH)")
+    p_mig.add_argument("--db", help="Path to destination SQLite DB (defaults to <source>.db)")
+    p_mig.set_defaults(func=cmd_migrate_sqlite)
 
     return p
 

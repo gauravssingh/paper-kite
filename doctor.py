@@ -229,6 +229,32 @@ def check_auth(host: str) -> dict[str, str]:
     return _check("Auth", STATUS_OK, "OIDC / Pocket ID SSO configured")
 
 
+def check_storage() -> dict[str, str]:
+    backend = os.environ.get("PAPER_STORAGE_BACKEND", "json").strip().lower()
+    if importlib.util.find_spec("sqlite3") is None:
+        return _check(
+            "Storage",
+            STATUS_WARN,
+            "Python sqlite3 module unavailable; using JSON ledger",
+            "Use a standard Python build with sqlite3 to enable PAPER_STORAGE_BACKEND=sqlite.",
+        )
+    if backend == "sqlite":
+        import sqlite3
+
+        db_path = config.resolve_ledger_path().with_suffix(".db")
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(str(db_path), timeout=2.0)
+                ok = conn.execute("PRAGMA quick_check").fetchone()
+                conn.close()
+                if not ok or ok[0] != "ok":
+                    return _check("Storage", STATUS_FAIL, f"SQLite integrity check failed for {db_path}")
+            except Exception as exc:
+                return _check("Storage", STATUS_FAIL, f"Could not open SQLite DB: {exc}")
+        return _check("Storage", STATUS_OK, f"SQLite backend enabled ({db_path.name})")
+    return _check("Storage", STATUS_OK, "JSON ledger backend (opt in to SQLite with PAPER_STORAGE_BACKEND=sqlite)")
+
+
 def run_diagnostics(*, check_port_free: bool = True, network_probe: bool = True) -> list[dict[str, str]]:
     config.load_all_env()
     host = os.environ.get("PAPER_HOST", "127.0.0.1")
@@ -238,6 +264,7 @@ def run_diagnostics(*, check_port_free: bool = True, network_probe: bool = True)
         check_dependencies(),
         check_env_file(),
         check_data_dir(),
+        check_storage(),
         check_provider(network_probe=network_probe),
         check_auth(host),
     ]

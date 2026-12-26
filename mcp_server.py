@@ -411,6 +411,16 @@ def get_historical_candles(
     if lookback <= 0 or lookback > 365:
         raise ValueError("days must be between 1 and 365.")
 
+    if paper._should_use_provider_override():
+        parsed = _safe_call(paper.get_market_provider().fetch_candles, norm, interval)
+        return {
+            "symbol": norm,
+            "interval": interval,
+            "lookback_days": lookback,
+            "count": len(parsed),
+            "candles": parsed,
+        }
+
     quotes = _safe_call(paper.fetch_quotes, [norm])
     q = quotes.get(norm)
     if not q or not q.get("instrument_token"):

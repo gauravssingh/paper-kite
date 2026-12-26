@@ -94,3 +94,23 @@ def test_migrate_from_json_backs_up_and_refuses_overwrite(tmp_path: Path):
     # Refuses to overwrite existing non-empty SQLite DB
     with pytest.raises(FileExistsError):
         store.migrate_from_json(json_path)
+
+
+def test_paper_sqlite_backend_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import paper
+
+    json_path = tmp_path / "paper_ledger.json"
+    json_path.write_text(json.dumps(_sample_ledger()), encoding="utf-8")
+    monkeypatch.setattr(paper, "LEDGER_PATH", json_path)
+    monkeypatch.setenv("PAPER_STORAGE_BACKEND", "sqlite")
+
+    loaded = paper.load_ledger()
+    assert loaded["cash"] == 95000.0
+    assert json_path.with_suffix(".db").exists()
+
+    loaded["cash"] = 94000.0
+    paper.save_ledger(loaded)
+    reloaded = paper.load_ledger()
+    assert reloaded["cash"] == 94000.0
+    # Original JSON untouched
+    assert json.loads(json_path.read_text(encoding="utf-8"))["cash"] == 95000.0

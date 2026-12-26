@@ -137,15 +137,32 @@ paper-kite/
 ├── config.py                  # Env loader, path resolution & symbol validation
 ├── providers.py               # Pluggable data providers (auto, yahoo, demo, kite)
 ├── auth.py                    # Simple single-password session auth
-├── paper.py                   # CLI engine & atomic JSON ledger management
+├── paper.py                   # CLI engine, Decimal accounting & ledger management
+├── storage.py                 # Optional SQLite LedgerStore & safe JSON migration
 ├── server.py                  # HTTP API & static web server
+├── coach.py                   # Rule-based & optional LLM Trading Coach
 ├── oidc.py                    # Optional OIDC / Pocket ID SSO client
 ├── mcp_server.py              # Optional MCP server for LLMs
-├── Dockerfile / docker-compose.yml  # Optional container setup
+├── Dockerfile / docker-compose.yml  # Optional container setup (localhost-only default)
 ├── web/                       # Frontend (index.html, styles.css, app.js)
-├── tests/                     # Unit & HTTP integration tests
+├── tests/                     # Unit, security, concurrency & HTTP tests
 └── STARTER_GUIDE.md           # Beginner's guide to safe equity investing
 ```
+
+---
+
+## Accounting Policy, SQLite & Security
+
+- **Fee-inclusive weighted-average cost basis (`Decimal` math):** Buy-side charges are added to the holding's `cost_basis` (and reflected in `avg_price`), and sell-side charges are deducted from `net_proceeds`. Every trade preserves the invariant `cash + sum(cost_basis) == starting_cash + realized_pnl`. Backdated trades (`--date` / `trade_date`) replay chronologically with sequential IDs.
+- **Optional SQLite backend:** JSON (`paper_ledger.json`) remains the default. To migrate safely (preserving the original JSON and creating a timestamped backup):
+  ```bash
+  python paper.py migrate-sqlite
+  export PAPER_STORAGE_BACKEND=sqlite
+  ```
+- **Secure defaults:**
+  - `docker-compose.yml` binds `${PAPER_BIND_IP:-127.0.0.1}:${PAPER_PORT:-8795}:8795` (localhost-only by default).
+  - `mcp_server.py --transport streamable-http` **fails closed (`401`)** unless `PAPER_KITE_MCP_TOKEN` is set; `CF-Connecting-IP` is trusted only when `PAPER_KITE_MCP_TRUST_CF_PROXY=1`.
+  - `POST /api/backup/restore` validates the full schema (rejecting `NaN`/`Infinity`, fractional quantities, negative charges, duplicate IDs) and creates a `paper_ledger.pre-restore-*.json` backup before restoring.
 
 ---
 

@@ -27,8 +27,10 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import auth
 import config
+import doctor
 import paper
 import providers
+import setup_wizard
 
 config.load_all_env()
 
@@ -53,7 +55,12 @@ if AUTH_MODE == "oidc":
     OIDC_SERVICE = oidc.OidcService(oidc.OidcConfig.from_env())
 
 PASSWORD_SERVICE = (
-    auth.PasswordAuthService(os.environ.get("PAPER_PASSWORD", "")) if AUTH_MODE == "password" else None
+    auth.PasswordAuthService(
+        os.environ.get("PAPER_PASSWORD", ""),
+        username=os.environ.get("PAPER_USERNAME", "Trader"),
+    )
+    if AUTH_MODE == "password"
+    else None
 )
 
 DEFAULT_WATCHLIST = [
@@ -230,11 +237,17 @@ def build_state_payload() -> dict[str, Any]:
     total_equity = cash + market_value
     overall_pnl = total_equity - starting_cash
     overall_pnl_pct = (overall_pnl / starting_cash * 100.0) if starting_cash else 0.0
+    profile = ledger.get("profile") if isinstance(ledger.get("profile"), dict) else {}
 
     return {
         "mode": "PAPER_TRADING",
         "auth_mode": AUTH_MODE,
         "provider": PROVIDER.info(),
+        "profile": {
+            "name": str(profile.get("name") or ""),
+            "experience": str(profile.get("experience") or ""),
+            "onboarded": bool(profile.get("onboarded", False)),
+        },
         "ledger_path": str(paper.LEDGER_PATH),
         "summary": {
             "starting_cash": round(starting_cash, 2),
@@ -672,6 +685,10 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/me":
                 session = self._current_session()
+                with _lock:
+                    ledger = paper.load_ledger()
+                profile = ledger.get("profile") if isinstance(ledger.get("profile"), dict) else {}
+                profile_name = str(profile.get("name") or "").strip()
                 if not session:
                     self._send_json(
                         200,
@@ -680,7 +697,8 @@ class Handler(BaseHTTPRequestHandler):
                             "auth_mode": AUTH_MODE,
                             "oidc_enabled": AUTH_MODE == "oidc",
                             "provider": PROVIDER.label,
-                            "name": "Local Trader",
+                            "name": profile_name or "Local Trader",
+                            "experience": str(profile.get("experience") or ""),
                             "email": "",
                             "groups": [],
                             "exp": None,
@@ -695,7 +713,8 @@ class Handler(BaseHTTPRequestHandler):
                             "auth_mode": "password",
                             "oidc_enabled": False,
                             "provider": "Password Login",
-                            "name": str(session.get("name") or "Trader"),
+                            "name": str(session.get("name") or profile_name or "Trader"),
+                            "experience": str(profile.get("experience") or ""),
                             "email": "",
                             "groups": [],
                             "exp": session.get("exp"),
@@ -715,6 +734,11 @@ class Handler(BaseHTTPRequestHandler):
                         "exp": session.get("exp"),
                     },
                 )
+                return
+            if path == "/api/doctor":
+                checks = doctor.run_diagnostics(check_port_free=False, network_probe=True)
+                has_fail = any(c["status"] == doctor.STATUS_FAIL for c in checks)
+                self._send_json(200, {"ok": not has_fail, "provider": PROVIDER.info(), "checks": checks})
                 return
             if path == "/api/state":
                 self._send_json(200, build_state_payload())
@@ -766,6 +790,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self) -> None:
+        global AUTH_MODE, PASSWORD_SERVICE
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -797,7 +822,7 @@ class Handler(BaseHTTPRequestHandler):
                         code=302,
                     )
                     return
-                token, ttl = PASSWORD_SERVICE.create_session_cookie("Trader")
+                token, ttl = PASSWORD_SERVICE.create_session_cookie(PASSWORD_SERVICE.username)
                 cookie = auth.format_cookie(auth.SESSION_COOKIE, token, max_age=ttl, secure=self._is_secure())
                 self._redirect(safe_next, code=302, cookies=[cookie])
                 return
@@ -871,6 +896,85 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     paper.save_ledger(restored)
                 self._send_json(200, {"ok": True, "trades": len(restored.get("trades", []))})
+                return
+            if path == "/api/setup/complete":
+                name = str(body.get("name") or "").strip()[:60]
+                experience = str(body.get("experience") or "beginner").strip().lower()
+                if experience not in ("beginner", "intermediate", "experienced"):
+                    experience = "beginner"
+                raw_symbols = body.get("watchlist")
+                clean_watchlist: list[str] = []
+                if isinstance(raw_symbols, list):
+                    for s in raw_symbols:
+                        try:
+                            norm = paper.normalize_symbol(str(s))
+                        except ValueError:
+                            continue
+                        if norm not in clean_watchlist:
+                            clean_watchlist.append(norm)
+
+                starting_cash = body.get("starting_cash")
+                with _lock:
+                    ledger = paper.load_ledger()
+                    if starting_cash is not None and not ledger.get("trades"):
+                        cash_val = float(starting_cash)
+                        if cash_val >= 1000:
+                            ledger = paper.default_ledger(cash_val)
+                    if clean_watchlist:
+                        ledger["watchlist"] = clean_watchlist
+                    ledger["profile"] = {
+                        "name": name or "Trader",
+                        "experience": experience,
+                        "onboarded": True,
+                        "updated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    }
+                    paper.save_ledger(ledger)
+
+                cookies: list[str] = []
+                auth_updated = False
+                enable_pw = bool(body.get("enable_password", False))
+                pw = str(body.get("password") or "").strip()
+                username = str(body.get("username") or name or "Trader").strip()[:40]
+                if enable_pw:
+                    if len(pw) < 6:
+                        raise ValueError("Password must be at least 6 characters.")
+                    import secrets as _secrets
+
+                    session_secret = _secrets.token_hex(24)
+                    # Only write .env if explicitly requested or local config dir is writable
+                    setup_wizard.write_env_config(
+                        host=HOST,
+                        port=PORT,
+                        data_dir=str(paper.LEDGER_PATH.parent),
+                        provider=PROVIDER.name,
+                        auth_mode="password",
+                        password=pw,
+                        session_secret=session_secret,
+                    )
+                    os.environ["PAPER_AUTH_MODE"] = "password"
+                    os.environ["PAPER_USERNAME"] = username
+                    os.environ["PAPER_PASSWORD"] = pw
+                    os.environ["PAPER_SESSION_SECRET"] = session_secret
+                    # Append username to .env for restarts
+                    with setup_wizard.ENV_PATH.open("a", encoding="utf-8") as ef:
+                        ef.write(f"PAPER_USERNAME={username}\n")
+                    AUTH_MODE = "password"
+                    PASSWORD_SERVICE = auth.PasswordAuthService(pw, secret=session_secret, username=username)
+                    token, ttl = PASSWORD_SERVICE.create_session_cookie(username)
+                    cookies.append(auth.format_cookie(auth.SESSION_COOKIE, token, max_age=ttl, secure=self._is_secure()))
+                    auth_updated = True
+
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "auth_mode": AUTH_MODE,
+                        "auth_updated": auth_updated,
+                        "profile": ledger["profile"],
+                        "watchlist_count": len(ledger.get("watchlist", [])),
+                    },
+                    cookies=cookies or None,
+                )
                 return
         except Exception as exc:
             self._send_json(400, {"error": str(exc)})

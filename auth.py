@@ -47,12 +47,19 @@ def format_cookie(name: str, value: str, *, max_age: int, secure: bool = False) 
 
 
 class PasswordAuthService:
-    """Stateless HMAC-signed session auth backed by a single password."""
+    """Stateless HMAC-signed session auth backed by a single username + password."""
 
-    def __init__(self, password: str, secret: str | None = None, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> None:
+    def __init__(
+        self,
+        password: str,
+        secret: str | None = None,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        username: str = "Trader",
+    ) -> None:
         self._salt = secrets.token_bytes(16)
         self._pw_hash = self._hash(password, self._salt) if password else b""
         self.configured = bool(password)
+        self.username = (username or "Trader").strip() or "Trader"
         raw_secret = (secret or os.environ.get("PAPER_SESSION_SECRET", "")).strip()
         self._secret = raw_secret.encode("utf-8") if raw_secret else secrets.token_bytes(32)
         self.ttl_seconds = max(300, int(ttl_seconds))

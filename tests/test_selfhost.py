@@ -196,3 +196,48 @@ def test_setup_wizard_writes_env_and_preserves_existing_ledger(tmp_path):
     # Second call must NOT overwrite existing ledger
     assert setup_wizard.init_ledger_if_missing(100_000.0, ledger_file) is False
     assert json.loads(ledger_file.read_text(encoding="utf-8"))["starting_cash"] == 500_000.0
+
+
+def test_http_doctor_and_setup_complete(tmp_path, monkeypatch):
+    ledger_path = tmp_path / "ledger.json"
+    env_path = tmp_path / ".env"
+    monkeypatch.setattr(paper, "LEDGER_PATH", ledger_path)
+    monkeypatch.setattr(setup_wizard, "ENV_PATH", env_path)
+    monkeypatch.setattr(server, "PROVIDER", providers.DemoProvider())
+    monkeypatch.setattr(server, "AUTH_MODE", "none")
+    monkeypatch.setattr(server, "PASSWORD_SERVICE", None)
+    monkeypatch.setattr(server, "ALLOWED_HOSTS", set())
+
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        doc = json.loads(urllib.request.urlopen(f"{base}/api/doctor").read())
+        assert "checks" in doc and len(doc["checks"]) >= 5
+
+        req = urllib.request.Request(
+            f"{base}/api/setup/complete",
+            data=json.dumps({
+                "name": "Rohan",
+                "experience": "intermediate",
+                "starting_cash": 250000,
+                "watchlist": ["NSE:NIFTYBEES", "NSE:INFY", "BAD;SYM"],
+                "enable_password": False,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        res = json.loads(urllib.request.urlopen(req).read())
+        assert res["ok"] is True
+        assert res["profile"]["name"] == "Rohan"
+        assert res["profile"]["experience"] == "intermediate"
+        assert res["watchlist_count"] == 2
+
+        st = json.loads(urllib.request.urlopen(f"{base}/api/state").read())
+        assert st["summary"]["starting_cash"] == 250000.0
+        assert st["profile"]["onboarded"] is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

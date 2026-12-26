@@ -27,6 +27,8 @@ const state = {
     to: "",
   },
   estTimer: null,
+  estReqSeq: 0,
+  stateReqSeq: 0,
   coachExplainOpen: false,
   coachCheckSeq: 0,
   coachChatMessages: [],
@@ -1259,6 +1261,7 @@ async function fetchEstimate() {
     if (rEl) rEl.textContent = "—";
     return;
   }
+  const reqSeq = ++state.estReqSeq;
   const gross = qty * price;
   $("est-gross").textContent = fmtINR(gross);
   try {
@@ -1268,6 +1271,7 @@ async function fetchEstimate() {
       body: JSON.stringify({ symbol: state.activeSymbol, side: state.side, qty, price }),
     });
     const data = await res.json();
+    if (reqSeq !== state.estReqSeq) return;
     const ch = Number(data?.charges?.total || 0);
     $("est-charges").textContent = fmtINR(ch);
     const total = state.side === "BUY" ? gross + ch : gross - ch;
@@ -1345,8 +1349,10 @@ function renderKiteBanner(kiteStatus) {
 }
 
 async function fetchState() {
+  const reqSeq = ++state.stateReqSeq;
   const res = await fetch("/api/state");
   const data = await res.json();
+  if (reqSeq !== state.stateReqSeq) return;
   if (!res.ok) throw new Error(data.error || "Failed to load state");
   state.data = data;
   renderKiteBanner(data.kite_status);

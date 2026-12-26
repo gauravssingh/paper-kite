@@ -87,8 +87,12 @@ PAPER_PASSWORD=your-strong-password
 
 ## Features
 
-- **Live Web Dashboard** (desktop & mobile responsive, dark/light theme)
-- **Watchlist** with NSE/BSE quotes, day change %, add/remove symbols
+- **Live Web Dashboard** (desktop & mobile responsive, dark/light theme with WCAG AA light-theme contrast)
+- **Mobile Holding & Trade History Cards** on narrow screens (`<=768px`) with non-color `▲`/`▼` P&L indicators and keyboard-accessible navigation
+- **Offline-ready Vendored Frontend Assets** (`lightweight-charts@5.4.0`, `marked@12.0.2`, `dompurify@3.2.4` under `web/vendor/`) with isolated chart error/stale/retry states so the dashboard stays usable without a CDN
+- **Provider-Aware Market Status** reflecting backend metadata (`Demo — Synthetic Data`, `Yahoo — Delayed`, `Kite — Live`, stale/unavailable quote states)
+- **Strict Order Quantity Validation** rejecting fractional, zero, negative, non-numeric, and oversized quantities across all order and Coach confirmation workflows
+- **Watchlist** with NSE/BSE quotes, day change %, accessible search combobox, and add/remove symbols
 - **Interactive candlestick & volume chart** (`5m`, `15m`, `1H`, `1D`) via TradingView Lightweight Charts
 - **Order Ticket** for simulated `BUY` / `SELL` (`CNC`) with live Zerodha charge estimates (pure-Python fallback or exact `kite` API), Market or Custom Limit price, and journal notes
 - **Performance & P&L Hero Strip**, Holdings weights, Trade History, Win Rate, **JSON Backup & Restore**, and Account Reset
@@ -123,7 +127,11 @@ pip install -r requirements-optional.txt
 ## Tests
 
 ```bash
+# Backend unit, security, concurrency & HTTP tests
 .venv/bin/python -m pytest -v
+
+# Zero-dependency frontend unit & static regression tests
+node --test tests/frontend_utils.test.js
 ```
 
 ---
@@ -144,8 +152,8 @@ paper-kite/
 ├── oidc.py                    # Optional OIDC / Pocket ID SSO client
 ├── mcp_server.py              # Optional MCP server for LLMs
 ├── Dockerfile / docker-compose.yml  # Optional container setup (localhost-only default)
-├── web/                       # Frontend (index.html, styles.css, app.js)
-├── tests/                     # Unit, security, concurrency & HTTP tests
+├── web/                       # Frontend (index.html, styles.css, app.js, utils.js, vendor/)
+├── tests/                     # Backend pytest & frontend Node unit/regression tests
 └── STARTER_GUIDE.md           # Beginner's guide to safe equity investing
 ```
 

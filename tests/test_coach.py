@@ -243,10 +243,10 @@ def test_stream_llm_chat_openrouter_events(monkeypatch):
         def __exit__(self, *args):
             return False
 
-        def iter_lines(self, decode_unicode=True):
-            yield 'data: {"model":"deepseek/deepseek-chat","choices":[{"delta":{"content":"Hello "}}]}'
-            yield 'data: {"model":"deepseek/deepseek-chat","choices":[{"delta":{"content":"trader"}}]}'
-            yield "data: [DONE]"
+        def iter_lines(self, decode_unicode=False):
+            yield 'data: {"model":"deepseek/deepseek-chat","choices":[{"delta":{"content":"Price ₹288.53 — "}}]}'.encode("utf-8")
+            yield 'data: {"model":"deepseek/deepseek-chat","choices":[{"delta":{"content":"looks steady"}}]}'.encode("utf-8")
+            yield b"data: [DONE]"
 
     monkeypatch.setattr(coach.requests, "post", lambda *a, **kw: FakeStreamResp())
     events = list(
@@ -258,7 +258,7 @@ def test_stream_llm_chat_openrouter_events(monkeypatch):
     )
     assert events[0]["type"] == "meta"
     deltas = "".join(e["text"] for e in events if e["type"] == "delta")
-    assert deltas == "Hello trader"
+    assert deltas == "Price ₹288.53 — looks steady"
     assert events[-1]["type"] == "done"
 
 

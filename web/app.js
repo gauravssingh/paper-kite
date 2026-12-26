@@ -15,6 +15,14 @@ const state = {
   lastCandles: [],
   activeInds: new Set(["markers"]),
   tagFilter: "",
+  historyFilters: {
+    search: "",
+    symbol: "",
+    side: "",
+    entry: "",
+    from: "",
+    to: "",
+  },
   estTimer: null,
   coachExplainOpen: false,
   coachCheckSeq: 0,
@@ -678,10 +686,45 @@ function renderHistory() {
       tags.map((tg) => `<option value="${escapeHtml(tg)}"${tg === current ? " selected" : ""}>${escapeHtml(tg)}</option>`).join("");
   }
 
-  const trades = state.tagFilter ? allTrades.filter((t) => t.tag === state.tagFilter) : allTrades;
+  const symSel = $("history-symbol-filter");
+  if (symSel) {
+    const syms = [...new Set(allTrades.map((t) => t.symbol).filter(Boolean))].sort();
+    const curSym = state.historyFilters.symbol || "";
+    symSel.innerHTML =
+      `<option value="">All symbols</option>` +
+      syms.map((s) => `<option value="${escapeHtml(s)}"${s === curSym ? " selected" : ""}>${escapeHtml(s)}</option>`).join("");
+  }
+
+  const hf = state.historyFilters;
+  const q = (hf.search || "").trim().toLowerCase();
+  const hasFilter = Boolean(state.tagFilter || q || hf.symbol || hf.side || hf.entry || hf.from || hf.to);
+
+  const trades = allTrades.filter((t) => {
+    if (state.tagFilter && t.tag !== state.tagFilter) return false;
+    if (hf.symbol && t.symbol !== hf.symbol) return false;
+    if (hf.side && t.side !== hf.side) return false;
+    if (hf.entry === "backdated" && !t.backdated) return false;
+    if (hf.entry === "regular" && t.backdated) return false;
+    const tradeDay = String(t.timestamp || "").slice(0, 10);
+    if (hf.from && tradeDay < hf.from) return false;
+    if (hf.to && tradeDay > hf.to) return false;
+    if (q) {
+      const hay = `${t.symbol || ""} ${t.tag || ""} ${t.note || ""} ${t.side || ""} ${tradeDay}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const clearBtn = $("history-clear-filters");
+  if (clearBtn) clearBtn.classList.toggle("hidden", !hasFilter);
+  const matchCount = $("history-match-count");
+  if (matchCount) {
+    matchCount.textContent = hasFilter ? `Showing ${trades.length} of ${allTrades.length}` : "";
+  }
+
   const tbody = $("history-tbody");
   if (!trades.length) {
-    tbody.innerHTML = `<tr><td colspan="10" class="muted" style="padding:16px;text-align:center;">${state.tagFilter ? "No trades match this tag." : "No simulated trades yet."}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="muted" style="padding:16px;text-align:center;">${hasFilter ? "No trades match the selected filters." : "No simulated trades yet."}</td></tr>`;
     return;
   }
   tbody.innerHTML = trades
@@ -689,10 +732,11 @@ function renderHistory() {
       const sideCls = t.side === "BUY" ? "pos" : "neg";
       const real = t.side === "SELL" ? `<span class="${clsSign(t.realized_pnl)}">${fmtINR(t.realized_pnl, true)}</span>` : "—";
       const tagHtml = t.tag ? `<span class="tag-chip">${escapeHtml(t.tag)}</span>` : "—";
+      const bdHtml = t.backdated ? ` <span class="tag-chip" title="Backdated investment">BD</span>` : "";
       return `
         <tr>
           <td class="muted">${t.id}</td>
-          <td class="mono muted">${t.timestamp.replace("T", " ").slice(0, 19)}</td>
+          <td class="mono muted">${t.timestamp.replace("T", " ").slice(0, 19)}${bdHtml}</td>
           <td class="${sideCls}"><b>${t.side}</b></td>
           <td>${escapeHtml(t.symbol)}</td>
           <td class="num">${t.qty}</td>
@@ -716,6 +760,21 @@ function updateTicketStatic() {
   const pLabel = $("order-price-label");
   if (pLabel) {
     pLabel.textContent = otype === "SL" ? "Trigger ₹" : otype === "LIMIT" ? "Limit ₹" : "Price (₹)";
+  }
+  const dateInput = $("order-date");
+  if (dateInput) {
+    if (!dateInput.max) {
+      const now = new Date();
+      const ist = new Date(now.getTime() + (5.5 * 60 + now.getTimezoneOffset()) * 60000);
+      dateInput.max = ist.toISOString().slice(0, 10);
+    }
+    const isPending = otype === "LIMIT" || otype === "SL";
+    dateInput.disabled = isPending;
+    if (isPending && dateInput.value) {
+      dateInput.value = "";
+      const dh = $("order-date-hint");
+      if (dh) { dh.textContent = ""; dh.classList.add("hidden"); }
+    }
   }
   const rRow = $("est-realized-row");
   if (rRow) rRow.classList.toggle("hidden", state.side !== "SELL");
@@ -806,18 +865,104 @@ async function fetchCoachCheck(qty, price) {
 }
 
 async function fetchChartExplain() {
-  const card = $("chart-explain-card");
-  if (!card) return;
-  card.classList.remove("hidden");
+  const pane = $("tab-explain");
+  if (!pane) return;
   if ($("ce-takeaway")) $("ce-takeaway").textContent = "Analyzing candles…";
+  const aiKey = `${state.activeSymbol}|${state.interval}`;
+  if (state.explainAiKey !== aiKey) {
+    state.explainAiKey = aiKey;
+    const aiBox = $("ce-ai-box");
+    const aiBody = $("ce-ai-body");
+    const aiModel = $("ce-ai-model");
+    if (aiBox) aiBox.classList.add("hidden");
+    if (aiBody) aiBody.innerHTML = "";
+    if (aiModel) aiModel.textContent = "";
+    if ($("btn-explain-ai")) {
+      $("btn-explain-ai").disabled = false;
+      $("btn-explain-ai").textContent = "AI Analysis";
+    }
+  }
+  if ($("ce-metrics")) $("ce-metrics").classList.add("hidden");
+  if ($("ce-range-wrap")) $("ce-range-wrap").classList.add("hidden");
   try {
     const res = await fetch(
       `/api/coach/explain?symbol=${encodeURIComponent(state.activeSymbol)}&interval=${encodeURIComponent(state.interval)}`
     );
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Could not explain chart");
-    if ($("ce-trend")) $("ce-trend").textContent = data.trend || "—";
+
+    const trendText = data.trend || "—";
+    const trendEl = $("ce-trend");
+    if (trendEl) {
+      trendEl.textContent = trendText;
+      const tLow = trendText.toLowerCase();
+      let tCls = "neutral";
+      if (tLow.includes("uptrend") || tLow.includes("above sma") || tLow.includes("recovering")) tCls = "bull";
+      else if (tLow.includes("downtrend") || tLow.includes("below sma") || tLow.includes("cooling")) tCls = "bear";
+      trendEl.className = `ce-trend-pill ${tCls}`;
+    }
+    const metaEl = $("ce-meta");
+    if (metaEl) metaEl.textContent = `${data.symbol || state.activeSymbol} · ${data.interval || state.interval}`;
     if ($("ce-takeaway")) $("ce-takeaway").textContent = data.takeaway || "";
+
+    const m = data.metrics || {};
+    const metricsEl = $("ce-metrics");
+    if (metricsEl && (m.sma20 != null || m.rsi != null || m.vol_ratio != null)) {
+      const tiles = [];
+      if (m.sma20 != null && m.last_close != null) {
+        const diffPct = ((m.last_close - m.sma20) / m.sma20) * 100;
+        const signCls = diffPct >= 0 ? "pos" : "neg";
+        tiles.push(`
+          <div class="ce-metric">
+            <span class="ce-m-label">SMA 20</span>
+            <span class="ce-m-val mono">${fmtINR(m.sma20)}</span>
+            <span class="ce-m-sub mono ${signCls}">${diffPct >= 0 ? "+" : ""}${diffPct.toFixed(1)}% vs LTP</span>
+          </div>`);
+      }
+      if (m.sma50 != null) {
+        const bull = m.sma20 != null && m.sma20 > m.sma50;
+        tiles.push(`
+          <div class="ce-metric">
+            <span class="ce-m-label">SMA 50</span>
+            <span class="ce-m-val mono">${fmtINR(m.sma50)}</span>
+            <span class="ce-m-sub ${bull ? "pos" : "neg"}">${m.sma20 != null ? (bull ? "Bullish stack" : "Bearish stack") : "Baseline"}</span>
+          </div>`);
+      }
+      if (m.rsi != null) {
+        let rZone = "Neutral";
+        let rCls = "";
+        if (m.rsi >= 70) { rZone = "Overbought"; rCls = "warn"; }
+        else if (m.rsi <= 30) { rZone = "Oversold"; rCls = "pos"; }
+        tiles.push(`
+          <div class="ce-metric">
+            <span class="ce-m-label">RSI (14)</span>
+            <span class="ce-m-val mono ${rCls}">${Number(m.rsi).toFixed(1)}</span>
+            <span class="ce-m-sub ${rCls}">${rZone}</span>
+          </div>`);
+      }
+      if (m.vol_ratio != null) {
+        const vLbl = m.vol_ratio >= 1.5 ? "High" : m.vol_ratio <= 0.6 ? "Light" : "Normal";
+        tiles.push(`
+          <div class="ce-metric">
+            <span class="ce-m-label">Volume</span>
+            <span class="ce-m-val mono">${Number(m.vol_ratio).toFixed(2)}×</span>
+            <span class="ce-m-sub">${vLbl} vs 20-bar avg</span>
+          </div>`);
+      }
+      metricsEl.innerHTML = tiles.join("");
+      metricsEl.classList.toggle("hidden", tiles.length === 0);
+    }
+
+    const rangeWrap = $("ce-range-wrap");
+    if (rangeWrap && m.support != null && m.resistance != null && m.resistance > m.support && m.last_close != null) {
+      const pct = Math.max(0, Math.min(100, ((m.last_close - m.support) / (m.resistance - m.support)) * 100));
+      if ($("ce-sup")) $("ce-sup").textContent = fmtINR(m.support);
+      if ($("ce-res")) $("ce-res").textContent = fmtINR(m.resistance);
+      if ($("ce-range-fill")) $("ce-range-fill").style.width = `${pct.toFixed(1)}%`;
+      if ($("ce-range-marker")) $("ce-range-marker").style.left = `${pct.toFixed(1)}%`;
+      rangeWrap.classList.remove("hidden");
+    }
+
     if ($("ce-bullets")) $("ce-bullets").innerHTML = renderCoachItems(data.bullets || []);
   } catch (err) {
     if ($("ce-takeaway")) $("ce-takeaway").textContent = err.message || "Chart analysis unavailable.";
@@ -983,7 +1128,8 @@ document.querySelectorAll(".mnav-btn").forEach((btn) => {
 });
 
 $("order-type").addEventListener("change", (e) => {
-  const needsPrice = e.target.value !== "MARKET";
+  const hasBackdate = Boolean($("order-date")?.value);
+  const needsPrice = e.target.value !== "MARKET" || hasBackdate;
   $("order-price").disabled = !needsPrice;
   const q = getActiveQuote();
   if (!needsPrice && q) $("order-price").value = q.ltp.toFixed(2);
@@ -992,29 +1138,213 @@ $("order-type").addEventListener("change", (e) => {
 });
 $("order-qty").addEventListener("input", scheduleEstimate);
 $("order-price").addEventListener("input", scheduleEstimate);
+const orderDateInput = $("order-date");
+if (orderDateInput) {
+  orderDateInput.addEventListener("change", async () => {
+    const val = orderDateInput.value.trim();
+    const hint = $("order-date-hint");
+    const otype = $("order-type").value;
+    if (!val) {
+      const needsPrice = otype !== "MARKET";
+      $("order-price").disabled = !needsPrice;
+      const q = getActiveQuote();
+      if (!needsPrice && q) $("order-price").value = q.ltp.toFixed(2);
+      if (hint) { hint.textContent = ""; hint.classList.add("hidden"); }
+      scheduleEstimate();
+      return;
+    }
+    $("order-price").disabled = false;
+    if (hint) {
+      hint.textContent = "Looking up historical close…";
+      hint.classList.remove("hidden");
+    }
+    try {
+      const res = await fetch(
+        `/api/historical-price?symbol=${encodeURIComponent(state.activeSymbol)}&date=${encodeURIComponent(val)}`
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Historical price unavailable");
+      $("order-price").value = Number(data.close).toFixed(2);
+      if (hint) {
+        const note = data.exact_match
+          ? `Close on ${data.candle_date}: ${fmtINR(data.close)}`
+          : `Holiday/weekend — prior close (${data.candle_date}): ${fmtINR(data.close)}`;
+        hint.textContent = `${note} · editable`;
+      }
+      scheduleEstimate();
+    } catch (err) {
+      if (hint) {
+        hint.textContent = err.message || "Enter price manually for this date.";
+      }
+    }
+  });
+}
 if ($("order-tag")) $("order-tag").addEventListener("input", scheduleEstimate);
 if ($("order-note")) $("order-note").addEventListener("input", scheduleEstimate);
+
+function closeExplainModal() {
+  state.coachExplainOpen = false;
+  if ($("btn-explain-chart")) $("btn-explain-chart").classList.remove("active");
+}
+
+function activateBottomTab(tabName) {
+  const targetTab = document.querySelector(`.tab[data-tab="${tabName}"]`);
+  const targetBody = $(`tab-${tabName}`);
+  if (!targetTab || !targetBody) return;
+  document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+  targetTab.classList.add("active");
+  document.querySelectorAll(".tab-body").forEach((b) => b.classList.add("hidden"));
+  targetBody.classList.remove("hidden");
+
+  const isExplain = tabName === "explain";
+  state.coachExplainOpen = isExplain;
+  if ($("btn-explain-chart")) $("btn-explain-chart").classList.toggle("active", isExplain);
+
+  if (isExplain) {
+    fetchChartExplain();
+  } else if (tabName === "account") {
+    fetchBenchmark();
+    fetchPortfolioDebrief();
+    requestAnimationFrame(() => {
+      const el = $("equity-chart-container");
+      if (state.equityChart && el && el.clientWidth > 0) {
+        state.equityChart.applyOptions({ width: el.clientWidth });
+        state.equityChart.timeScale().fitContent();
+      }
+    });
+  }
+}
 
 const btnExplainChart = $("btn-explain-chart");
 if (btnExplainChart) {
   btnExplainChart.addEventListener("click", () => {
-    state.coachExplainOpen = !state.coachExplainOpen;
-    btnExplainChart.classList.toggle("active", state.coachExplainOpen);
-    const card = $("chart-explain-card");
-    if (state.coachExplainOpen) {
-      fetchChartExplain();
-    } else if (card) {
-      card.classList.add("hidden");
+    activateBottomTab("explain");
+    const panel = document.querySelector(".bottom-panel");
+    if (panel && window.innerWidth <= 1024) {
+      panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   });
 }
 const btnExplainClose = $("btn-explain-close");
 if (btnExplainClose) {
-  btnExplainClose.addEventListener("click", () => {
-    state.coachExplainOpen = false;
-    if (btnExplainChart) btnExplainChart.classList.remove("active");
-    const card = $("chart-explain-card");
-    if (card) card.classList.add("hidden");
+  btnExplainClose.addEventListener("click", () => activateBottomTab("holdings"));
+}
+async function runExplainAiAnalysis() {
+  const btn = $("btn-explain-ai");
+  const aiBox = $("ce-ai-box");
+  const aiBody = $("ce-ai-body");
+  const aiModel = $("ce-ai-model");
+  if (!aiBox || !aiBody) return;
+
+  const reqKey = `${state.activeSymbol}|${state.interval}`;
+  state.explainAiKey = reqKey;
+  aiBox.classList.remove("hidden", "error");
+  aiBody.innerHTML = `<span class="muted">Analyzing ${escapeHtml(state.activeSymbol)} (${escapeHtml(state.interval)}) with AI…</span>`;
+  if (aiModel) aiModel.textContent = "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Analyzing…";
+  }
+
+  const prompt = (
+    `Give a concise, practical deeper analysis of ${state.activeSymbol} on the ${state.interval} chart. ` +
+    `Cover: (1) current setup & trend structure, (2) key support/resistance and risk levels, ` +
+    `(3) volume & momentum context, and (4) **Suggested Next Action** — give one clear, educational paper-trading action ` +
+    `(e.g., wait for a pullback/breakout, place a LIMIT entry near support, trim/hold if already held, or set a Stop-Loss) ` +
+    `with concrete price level(s) to watch and a brief risk note. ` +
+    `Include a fenced \`paper-action\` JSON block if you are suggesting a concrete order. ` +
+    `Keep it crisp and structured with short bullet points.`
+  );
+
+  let fullText = "";
+  let gotError = false;
+  try {
+    const res = await fetch("/api/coach/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: prompt }],
+        symbol: state.activeSymbol,
+        interval: state.interval,
+        include_context: true,
+      }),
+    });
+    if (!res.ok || !res.body) {
+      let errMsg = "AI Analysis failed. Check your LLM provider in Coach settings.";
+      try {
+        const d = await res.json();
+        if (d.error) errMsg = d.error;
+      } catch {}
+      throw new Error(errMsg);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (state.explainAiKey !== reqKey) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith("data:")) continue;
+        let ev = null;
+        try {
+          ev = JSON.parse(line.slice(5).trim());
+        } catch {
+          continue;
+        }
+        if ((ev.type === "meta" || ev.type === "done") && ev.model && aiModel) {
+          aiModel.textContent = ev.model;
+        } else if (ev.type === "delta" && ev.text) {
+          fullText += ev.text;
+          aiBody.innerHTML = renderCoachRichHtml(fullText);
+        } else if (ev.type === "error") {
+          gotError = true;
+          aiBox.classList.add("error");
+          aiBody.innerHTML = `<span>${escapeHtml(ev.error || "Streaming error")}</span>`;
+        }
+      }
+    }
+    if (!fullText && !gotError && state.explainAiKey === reqKey) {
+      aiBox.classList.add("error");
+      aiBody.innerHTML = `<span>Empty response from model.</span>`;
+    }
+  } catch (err) {
+    if (state.explainAiKey === reqKey) {
+      aiBox.classList.add("error");
+      aiBody.innerHTML = `<span>${escapeHtml(err.message || "AI analysis unavailable.")}</span>`;
+    }
+  } finally {
+    if (btn && state.explainAiKey === reqKey) {
+      btn.disabled = false;
+      btn.textContent = fullText ? "Refresh AI" : "AI Analysis";
+    }
+  }
+}
+
+const btnExplainAi = $("btn-explain-ai");
+if (btnExplainAi) {
+  btnExplainAi.addEventListener("click", runExplainAiAnalysis);
+}
+const btnExplainAiSettings = $("btn-explain-ai-settings");
+if (btnExplainAiSettings) {
+  btnExplainAiSettings.addEventListener("click", () => openSettingsModal("coach"));
+}
+const btnExplainAsk = $("btn-explain-ask");
+if (btnExplainAsk) {
+  btnExplainAsk.addEventListener("click", () => {
+    if (typeof openCoachDrawer === "function") {
+      openCoachDrawer();
+      const inp = $("cdw-input");
+      if (inp) {
+        inp.value = `Explain the current ${state.activeSymbol} (${state.interval}) chart setup, key support/resistance, and what to watch next.`;
+        inp.focus();
+      }
+    }
   });
 }
 const ccTuneBtn = $("cc-tune-btn");
@@ -1063,9 +1393,216 @@ function renderMarkdownSafe(text) {
   return escapeHtml(raw).replace(/\n/g, "<br>");
 }
 
+function normalizePaperAction(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const side = String(obj.side || "").toUpperCase();
+  if (side !== "BUY" && side !== "SELL") return null;
+  const rawSym = String(obj.symbol || state.activeSymbol || "").trim().toUpperCase();
+  if (!rawSym) return null;
+  const symbol = rawSym.includes(":") ? rawSym : `NSE:${rawSym}`;
+  const rawType = String(obj.order_type || "LIMIT").toUpperCase();
+  const order_type = ["MARKET", "LIMIT", "SL", "LIMIT_SIM"].includes(rawType) ? rawType : "LIMIT";
+  const qty = Math.max(1, parseInt(obj.qty, 10) || 1);
+  const priceNum = obj.price != null && obj.price !== "" ? Number(obj.price) : null;
+  const price = priceNum && Number.isFinite(priceNum) && priceNum > 0 ? Number(priceNum.toFixed(2)) : null;
+  return {
+    symbol,
+    side,
+    order_type,
+    qty,
+    price,
+    tag: String(obj.tag || "coach").trim().slice(0, 24),
+    note: String(obj.note || obj.reason || "Coach suggested paper trade").trim().slice(0, 140),
+    reason: String(obj.reason || "").trim().slice(0, 220),
+  };
+}
+
+function renderPaperActionCard(action) {
+  const payloadAttr = escapeHtml(JSON.stringify(action));
+  const sideCls = action.side === "BUY" ? "pos" : "neg";
+  const pxText = action.price != null ? ` @ ${fmtINR(action.price)}` : " @ Market LTP";
+  const actionLabel = action.order_type === "LIMIT" || action.order_type === "SL"
+    ? `Queue ${action.order_type}`
+    : `Paper ${action.order_type === "LIMIT_SIM" ? "Custom" : "Market"}`;
+  return `
+    <div class="paper-action-card">
+      <div class="pac-main">
+        <div class="pac-title">
+          <span class="pac-badge">Suggested Action</span>
+          <span class="mono ${sideCls}"><b>${escapeHtml(action.side)} ${action.qty} × ${escapeHtml(action.symbol)}</b></span>
+          <span class="mono muted">${escapeHtml(pxText)}</span>
+          <span class="tag-chip">${escapeHtml(actionLabel)}</span>
+        </div>
+        ${action.reason ? `<div class="pac-reason muted">${escapeHtml(action.reason)}</div>` : ""}
+      </div>
+      <button type="button" class="btn-accept-action" data-paper-action="${payloadAttr}">Accept Suggestion</button>
+    </div>`;
+}
+
+function renderCoachRichHtml(text) {
+  const raw = String(text || "");
+  const fenceRe = /```paper-action\s*([\s\S]*?)```/gi;
+  let lastIdx = 0;
+  let out = "";
+  let match;
+  while ((match = fenceRe.exec(raw)) !== null) {
+    const before = raw.slice(lastIdx, match.index);
+    if (before.trim()) out += renderMarkdownSafe(before);
+    let parsed = null;
+    try {
+      parsed = normalizePaperAction(JSON.parse(match[1].trim()));
+    } catch {}
+    if (parsed) {
+      out += renderPaperActionCard(parsed);
+    }
+    lastIdx = fenceRe.lastIndex;
+  }
+  const tail = raw.slice(lastIdx);
+  if (tail.trim()) out += renderMarkdownSafe(tail);
+  return out;
+}
+
+let pendingConfirmedAction = null;
+
+async function refreshActionModalEstimate() {
+  if (!pendingConfirmedAction) return;
+  const qty = Math.max(1, parseInt($("acm-qty")?.value || "1", 10) || 1);
+  let price = parseFloat($("acm-price")?.value || "0") || 0;
+  if (price <= 0) {
+    const q = (state.data?.watchlist || []).find((w) => w.symbol === pendingConfirmedAction.symbol);
+    price = q?.ltp || 0;
+  }
+  const gross = qty * price;
+  if ($("acm-gross")) $("acm-gross").textContent = fmtINR(gross);
+  if ($("acm-total-label")) $("acm-total-label").textContent = pendingConfirmedAction.side === "BUY" ? "Total Debit" : "Net Proceeds";
+  if (qty <= 0 || price <= 0) return;
+  try {
+    const res = await fetch("/api/charges", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: pendingConfirmedAction.symbol, side: pendingConfirmedAction.side, qty, price }),
+    });
+    const data = await res.json();
+    if (!res.ok) return;
+    const ch = Number(data.charges?.total || 0);
+    if ($("acm-charges")) $("acm-charges").textContent = fmtINR(ch);
+    const total = pendingConfirmedAction.side === "BUY" ? gross + ch : Math.max(0, gross - ch);
+    if ($("acm-total")) $("acm-total").textContent = fmtINR(total);
+  } catch {}
+}
+
+function closeActionConfirmModal() {
+  pendingConfirmedAction = null;
+  $("action-confirm-modal")?.classList.add("hidden");
+  const t = $("acm-toast");
+  if (t) { t.classList.add("hidden"); t.textContent = ""; }
+}
+
+function openActionConfirmModal(action) {
+  const modal = $("action-confirm-modal");
+  if (!modal || !action) return;
+  pendingConfirmedAction = { ...action };
+
+  const q = (state.data?.watchlist || []).find((w) => w.symbol === action.symbol);
+  const effectivePrice = action.price != null ? action.price : (q?.ltp || 0);
+
+  if ($("acm-symbol")) $("acm-symbol").textContent = action.symbol;
+  if ($("acm-side")) {
+    $("acm-side").textContent = action.side;
+    $("acm-side").className = action.side === "BUY" ? "pos" : "neg";
+  }
+  if ($("acm-type")) $("acm-type").textContent = action.order_type;
+  if ($("acm-qty")) $("acm-qty").value = String(action.qty);
+  if ($("acm-price")) {
+    $("acm-price").value = effectivePrice > 0 ? Number(effectivePrice).toFixed(2) : "";
+    $("acm-price").disabled = action.order_type === "MARKET";
+  }
+  if ($("acm-price-label")) {
+    $("acm-price-label").textContent = action.order_type === "SL" ? "Trigger Price (₹)" : action.order_type === "LIMIT" ? "Limit Price (₹)" : "Est. LTP (₹)";
+  }
+  if ($("acm-tag")) $("acm-tag").textContent = action.tag || "coach";
+  if ($("acm-note")) $("acm-note").value = action.note || "";
+  if ($("acm-reason")) $("acm-reason").textContent = action.reason || "Review the exact simulated order parameters below before confirming.";
+  const confirmBtn = $("acm-confirm");
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.className = `btn-submit ${action.side === "BUY" ? "buy" : "sell"}`;
+    const verb = action.order_type === "LIMIT" || action.order_type === "SL" ? `Queue ${action.order_type}` : "Confirm & Execute";
+    confirmBtn.textContent = `${verb} ${action.side}`;
+  }
+  const t = $("acm-toast");
+  if (t) { t.classList.add("hidden"); t.textContent = ""; }
+  modal.classList.remove("hidden");
+  refreshActionModalEstimate();
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.("[data-paper-action]");
+  if (!btn) return;
+  try {
+    const parsed = JSON.parse(btn.dataset.paperAction || "{}");
+    const norm = normalizePaperAction(parsed);
+    if (norm) openActionConfirmModal(norm);
+  } catch {}
+});
+$("acm-close")?.addEventListener("click", closeActionConfirmModal);
+$("acm-cancel")?.addEventListener("click", closeActionConfirmModal);
+$("action-confirm-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("action-confirm-modal")) closeActionConfirmModal();
+});
+$("acm-qty")?.addEventListener("input", refreshActionModalEstimate);
+$("acm-price")?.addEventListener("input", refreshActionModalEstimate);
+$("acm-confirm")?.addEventListener("click", async () => {
+  if (!pendingConfirmedAction) return;
+  const btn = $("acm-confirm");
+  const toast = $("acm-toast");
+  btn.disabled = true;
+  try {
+    const qty = parseInt($("acm-qty")?.value || "0", 10);
+    if (!qty || qty <= 0) throw new Error("Quantity must be a positive integer.");
+    const payload = {
+      symbol: pendingConfirmedAction.symbol,
+      side: pendingConfirmedAction.side,
+      order_type: pendingConfirmedAction.order_type,
+      qty,
+      tag: pendingConfirmedAction.tag || "coach",
+      note: ($("acm-note")?.value || "").trim(),
+    };
+    if (pendingConfirmedAction.order_type !== "MARKET") {
+      const px = parseFloat($("acm-price")?.value || "0");
+      if (!px || px <= 0) throw new Error("Price must be greater than 0.");
+      payload.price = px;
+    }
+    const res = await fetch("/api/order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Order failed");
+    const msg = data.pending_order
+      ? `Queued ${data.pending_order.order_type} ${data.pending_order.side} ${data.pending_order.qty} × ${data.pending_order.symbol} @ ${fmtINR(data.pending_order.price)}`
+      : `${data.trade.side} ${data.trade.qty} × ${data.trade.symbol} @ ${fmtINR(data.trade.price)} (charges ${fmtINR(data.trade.charges)})`;
+    if (toast) {
+      toast.textContent = msg;
+      toast.className = "toast ok";
+    }
+    showToast(msg, true);
+    await fetchState();
+    setTimeout(closeActionConfirmModal, 900);
+  } catch (err) {
+    if (toast) {
+      toast.textContent = err.message || "Failed to execute suggested action.";
+      toast.className = "toast err";
+    }
+    btn.disabled = false;
+  }
+});
+
 function renderCoachChatMessages() {
   const box = $("cdw-messages");
   if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
   if (!state.coachChatMessages.length) {
     box.innerHTML = `<div class="cdw-empty">Ask about your portfolio, the active chart, or a trade idea. Uses your live paper-kite context (read-only).</div>`;
     return;
@@ -1075,7 +1612,7 @@ function renderCoachChatMessages() {
       const roleCls = m.error ? "error" : escapeHtml(m.role);
       const roleLabel = m.error ? "Error" : m.role === "user" ? "You" : `Coach${m.model ? ` · ${escapeHtml(m.model)}` : ""}`;
       const bodyHtml = m.role === "assistant" && !m.error
-        ? `<div class="cdw-md">${renderMarkdownSafe(m.content || (m.streaming ? "…" : ""))}</div>`
+        ? `<div class="cdw-md" data-md-idx="${idx}">${m.content ? renderCoachRichHtml(m.content) : `<span class="cdw-typing">Thinking…</span>`}</div>`
         : escapeHtml(m.content);
       const copyBtn = m.role === "assistant" && !m.error && !m.streaming && m.content
         ? `<button type="button" class="cdw-copy-btn" data-copy-msg="${idx}">Copy</button>`
@@ -1096,7 +1633,20 @@ function renderCoachChatMessages() {
       }
     });
   });
-  box.scrollTop = box.scrollHeight;
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function updateStreamingMessageNode(idx, msg) {
+  const box = $("cdw-messages");
+  if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+  const mdNode = box.querySelector(`[data-md-idx="${idx}"]`);
+  if (!mdNode) {
+    renderCoachChatMessages();
+    return;
+  }
+  mdNode.innerHTML = msg.content ? renderCoachRichHtml(msg.content) : `<span class="cdw-typing">Thinking…</span>`;
+  if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
 async function sendCoachChat(text) {
@@ -1112,7 +1662,10 @@ async function sendCoachChat(text) {
   state.coachChatMessages.push({ role: "user", content: prompt });
   const assistantMsg = { role: "assistant", content: "", model: "", streaming: true };
   state.coachChatMessages.push(assistantMsg);
+  const assistantIdx = state.coachChatMessages.length - 1;
   renderCoachChatMessages();
+  const box = $("cdw-messages");
+  if (box) box.scrollTop = box.scrollHeight;
   if (input) input.value = "";
   if (sendBtn) {
     sendBtn.disabled = true;
@@ -1140,7 +1693,7 @@ async function sendCoachChat(text) {
     }
 
     const reader = res.body.getReader();
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8");
     let buffer = "";
     while (true) {
       const { value, done } = await reader.read();
@@ -1161,7 +1714,7 @@ async function sendCoachChat(text) {
           assistantMsg.model = ev.model;
         } else if (ev.type === "delta" && ev.text) {
           assistantMsg.content += ev.text;
-          renderCoachChatMessages();
+          updateStreamingMessageNode(assistantIdx, assistantMsg);
         } else if (ev.type === "done" && ev.model) {
           assistantMsg.model = ev.model;
         } else if (ev.type === "error") {
@@ -1274,6 +1827,106 @@ if (tagFilterSel) {
     renderHistory();
   });
 }
+const histSearchInput = $("history-search-filter");
+if (histSearchInput) {
+  histSearchInput.addEventListener("input", () => {
+    state.historyFilters.search = histSearchInput.value;
+    renderHistory();
+  });
+}
+const histSymSel = $("history-symbol-filter");
+if (histSymSel) {
+  histSymSel.addEventListener("change", () => {
+    state.historyFilters.symbol = histSymSel.value;
+    renderHistory();
+  });
+}
+const histSideSel = $("history-side-filter");
+if (histSideSel) {
+  histSideSel.addEventListener("change", () => {
+    state.historyFilters.side = histSideSel.value;
+    renderHistory();
+  });
+}
+const histEntrySel = $("history-backdated-filter");
+if (histEntrySel) {
+  histEntrySel.addEventListener("change", () => {
+    state.historyFilters.entry = histEntrySel.value;
+    renderHistory();
+  });
+}
+const histFromInput = $("history-from-filter");
+if (histFromInput) {
+  histFromInput.addEventListener("change", () => {
+    state.historyFilters.from = histFromInput.value;
+    renderHistory();
+  });
+}
+const histToInput = $("history-to-filter");
+if (histToInput) {
+  histToInput.addEventListener("change", () => {
+    state.historyFilters.to = histToInput.value;
+    renderHistory();
+  });
+}
+const histClearBtn = $("history-clear-filters");
+if (histClearBtn) {
+  histClearBtn.addEventListener("click", () => {
+    state.tagFilter = "";
+    state.historyFilters = { search: "", symbol: "", side: "", entry: "", from: "", to: "" };
+    if (tagFilterSel) tagFilterSel.value = "";
+    if (histSearchInput) histSearchInput.value = "";
+    if (histSymSel) histSymSel.value = "";
+    if (histSideSel) histSideSel.value = "";
+    if (histEntrySel) histEntrySel.value = "";
+    if (histFromInput) histFromInput.value = "";
+    if (histToInput) histToInput.value = "";
+    renderHistory();
+  });
+}
+
+// Collapsible watchlist rail (persisted in localStorage)
+(function initWatchlistCollapse() {
+  const workspaceEl = document.querySelector(".workspace");
+  const toggleBtn = $("btn-wl-collapse");
+  const headerEl = document.querySelector("#watchlist-panel .wl-header");
+  if (!workspaceEl || !toggleBtn) return;
+
+  const STORAGE_KEY = "paper-kite-wl-collapsed";
+
+  function applyCollapsed(collapsed, save = false) {
+    workspaceEl.classList.toggle("watchlist-collapsed", collapsed);
+    toggleBtn.textContent = collapsed ? "»" : "«";
+    toggleBtn.title = collapsed ? "Expand watchlist" : "Collapse watchlist";
+    toggleBtn.setAttribute("aria-label", toggleBtn.title);
+    toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    if (save) {
+      try {
+        localStorage.setItem(STORAGE_KEY, collapsed ? "1" : "0");
+      } catch {}
+    }
+    requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  }
+
+  let initial = false;
+  try {
+    initial = localStorage.getItem(STORAGE_KEY) === "1";
+  } catch {}
+  applyCollapsed(initial, false);
+
+  toggleBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    applyCollapsed(!workspaceEl.classList.contains("watchlist-collapsed"), true);
+  });
+
+  if (headerEl) {
+    headerEl.addEventListener("click", () => {
+      if (workspaceEl.classList.contains("watchlist-collapsed")) {
+        applyCollapsed(false, true);
+      }
+    });
+  }
+})();
 
 $("btn-submit").addEventListener("click", async () => {
   const btn = $("btn-submit");
@@ -1281,6 +1934,7 @@ $("btn-submit").addEventListener("click", async () => {
   try {
     const qty = parseInt($("order-qty").value || "0", 10);
     const otype = $("order-type").value;
+    const tradeDate = ($("order-date")?.value || "").trim();
     const payload = {
       symbol: state.activeSymbol,
       side: state.side,
@@ -1289,7 +1943,8 @@ $("btn-submit").addEventListener("click", async () => {
       tag: ($("order-tag")?.value || "").trim(),
       note: $("order-note").value.trim(),
     };
-    if (otype !== "MARKET") payload.price = parseFloat($("order-price").value);
+    if (tradeDate) payload.trade_date = tradeDate;
+    if (otype !== "MARKET" || tradeDate) payload.price = parseFloat($("order-price").value);
     const res = await fetch("/api/order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1302,10 +1957,16 @@ $("btn-submit").addEventListener("click", async () => {
       showToast(`Queued ${o.order_type} ${o.side} ${o.qty} x ${o.symbol} @ ${fmtINR(o.price)}`, true);
     } else {
       const t = data.trade;
-      showToast(`${t.side} ${t.qty} x ${t.symbol} @ ${fmtINR(t.price)} (charges ${fmtINR(t.charges)})`, true);
+      const bdSuffix = t.backdated ? ` [${t.timestamp.slice(0, 10)}]` : "";
+      showToast(`${t.side} ${t.qty} x ${t.symbol} @ ${fmtINR(t.price)} (charges ${fmtINR(t.charges)})${bdSuffix}`, true);
     }
     $("order-note").value = "";
     if ($("order-tag")) $("order-tag").value = "";
+    if ($("order-date")) {
+      $("order-date").value = "";
+      const dh = $("order-date-hint");
+      if (dh) { dh.textContent = ""; dh.classList.add("hidden"); }
+    }
     await fetchState();
   } catch (err) {
     showToast(err.message, false);
@@ -1454,23 +2115,7 @@ document.querySelectorAll("#tf-group button").forEach((btn) => {
 });
 
 document.querySelectorAll(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    tab.classList.add("active");
-    document.querySelectorAll(".tab-body").forEach((b) => b.classList.add("hidden"));
-    $(`tab-${tab.dataset.tab}`).classList.remove("hidden");
-    if (tab.dataset.tab === "account") {
-      fetchBenchmark();
-      fetchPortfolioDebrief();
-      requestAnimationFrame(() => {
-        const el = $("equity-chart-container");
-        if (state.equityChart && el && el.clientWidth > 0) {
-          state.equityChart.applyOptions({ width: el.clientWidth });
-          state.equityChart.timeScale().fitContent();
-        }
-      });
-    }
-  });
+  tab.addEventListener("click", () => activateBottomTab(tab.dataset.tab));
 });
 
 $("btn-refresh").addEventListener("click", async () => {
@@ -1622,6 +2267,8 @@ guideModal.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     guideModal.classList.add("hidden");
+    closeActionConfirmModal();
+    closeExplainModal();
     closeCoachDrawer();
     closeSettingsModal();
     closeProfileMenu();
@@ -1880,6 +2527,9 @@ function switchSettingsTab(tab, updateHash = true) {
   document.querySelectorAll(".stab-pane").forEach((p) => {
     p.classList.toggle("hidden", p.id !== `stab-${safeTab}`);
   });
+  if (safeTab === "coach") {
+    fetchOpenRouterUsage();
+  }
   if (updateHash) {
     history.replaceState(null, "", `#settings/${safeTab}`);
   }
@@ -1887,6 +2537,57 @@ function switchSettingsTab(tab, updateHash = true) {
 
 const btnSettings = $("btn-settings");
 const pmSettings = $("pm-settings");
+function fmtUSD(val) {
+  if (val == null || Number.isNaN(Number(val))) return "—";
+  const n = Number(val);
+  if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(4).replace(/(\.\d{2})00$/, "$1")}`;
+}
+
+async function fetchOpenRouterUsage() {
+  const statusEl = $("ccfg-or-status");
+  const refreshBtn = $("ccfg-or-refresh");
+  if (!statusEl) return;
+  if (refreshBtn) refreshBtn.disabled = true;
+  statusEl.textContent = "Fetching OpenRouter key usage…";
+  try {
+    const res = await fetch("/api/settings/coach/usage");
+    const data = await res.json();
+    if (!data.ok) {
+      ["ccfg-or-total", "ccfg-or-daily", "ccfg-or-monthly", "ccfg-or-remaining"].forEach((id) => {
+        if ($(id)) $(id).textContent = "—";
+      });
+      if ($("ccfg-or-label")) $("ccfg-or-label").textContent = "Key: —";
+      if ($("ccfg-or-weekly")) $("ccfg-or-weekly").textContent = "Weekly: —";
+      if ($("ccfg-or-limit")) $("ccfg-or-limit").textContent = "Cap: —";
+      if ($("ccfg-or-tier")) $("ccfg-or-tier").classList.add("hidden");
+      statusEl.textContent = data.error || "Usage unavailable.";
+      return;
+    }
+    if ($("ccfg-or-total")) $("ccfg-or-total").textContent = fmtUSD(data.usage);
+    if ($("ccfg-or-daily")) $("ccfg-or-daily").textContent = data.usage_daily != null ? fmtUSD(data.usage_daily) : "—";
+    if ($("ccfg-or-monthly")) $("ccfg-or-monthly").textContent = data.usage_monthly != null ? fmtUSD(data.usage_monthly) : "—";
+    if ($("ccfg-or-weekly")) $("ccfg-or-weekly").textContent = data.usage_weekly != null ? `Weekly: ${fmtUSD(data.usage_weekly)}` : "Weekly: —";
+    if ($("ccfg-or-label")) $("ccfg-or-label").textContent = data.label ? `Key: ${data.label}` : "Key: Active";
+    if ($("ccfg-or-remaining")) {
+      $("ccfg-or-remaining").textContent = data.limit_remaining != null ? fmtUSD(data.limit_remaining) : "No cap";
+    }
+    if ($("ccfg-or-limit")) {
+      $("ccfg-or-limit").textContent = data.limit != null ? `Cap: ${fmtUSD(data.limit)}` : "Cap: Unlimited";
+    }
+    if ($("ccfg-or-tier")) {
+      $("ccfg-or-tier").classList.toggle("hidden", !data.is_free_tier);
+    }
+    statusEl.textContent = `Updated at ${new Date().toLocaleTimeString()}`;
+  } catch (err) {
+    statusEl.textContent = err.message || "Failed to fetch OpenRouter usage.";
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+$("ccfg-or-refresh")?.addEventListener("click", fetchOpenRouterUsage);
+
 if (btnSettings) btnSettings.addEventListener("click", () => openSettingsModal("general"));
 if (pmSettings) pmSettings.addEventListener("click", () => openSettingsModal("mcp"));
 $("settings-close").addEventListener("click", () => closeSettingsModal());

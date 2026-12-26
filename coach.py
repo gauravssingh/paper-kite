@@ -939,7 +939,13 @@ def build_system_prompt(config: dict[str, Any] | None = None, context: dict[str,
         "- This is strictly a PAPER_TRADING simulator for learning. Never claim to place live or paper orders.\n"
         "- Do not give guaranteed return promises or financial advice; frame suggestions as learning experiments.\n"
         "- Cite exact numbers from the provided JSON context (never invent prices, holdings, or P&L).\n"
-        "- Keep responses concise, structured, and easy to scan (plain markdown, no emojis)."
+        "- Match the user's message: if they just say hello or ask a short question, reply briefly and warmly in 2-3 lines and offer a few things to explore. Only give a full portfolio breakdown when asked.\n"
+        "- Keep responses concise, structured, and easy to scan (clean markdown, no emojis).\n"
+        "- When recommending a concrete simulated paper trade, include ONE fenced block using language `paper-action` with strict JSON so the UI can show a confirmable Accept Suggestion button (the user will always review and confirm in a modal before anything runs):\n"
+        "```paper-action\n"
+        '{"symbol":"NSE:NIFTYBEES","side":"BUY","order_type":"LIMIT","qty":5,"price":260.0,"tag":"coach","note":"Short note","reason":"Brief reason"}\n'
+        "```\n"
+        "  Valid fields: symbol (NSE:/BSE:), side (BUY/SELL), order_type (MARKET/LIMIT/SL/LIMIT_SIM), qty (positive integer), price (number, optional for MARKET), tag, note, reason. Never claim it has already been placed."
     )
     ctx_block = ""
     if context is not None:
@@ -992,6 +998,7 @@ def call_llm_chat(
                 "messages": clean_msgs,
             }
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            resp.encoding = "utf-8"
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400:
                 err_msg = (data.get("error") or {}).get("message") if isinstance(data, dict) else resp.text
@@ -1013,6 +1020,7 @@ def call_llm_chat(
                 "max_tokens": 900,
             }
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            resp.encoding = "utf-8"
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400:
                 err_obj = data.get("error") if isinstance(data, dict) else None
@@ -1041,6 +1049,45 @@ def call_llm_chat(
             "prompt_tokens": usage.get("prompt_tokens") or usage.get("input_tokens"),
             "completion_tokens": usage.get("completion_tokens") or usage.get("output_tokens"),
         },
+    }
+
+
+def fetch_openrouter_key_usage(api_key: str, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Fetch live usage & spend cap info for the configured OpenRouter API key."""
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("No OpenRouter API key configured.")
+    resp = requests.get(
+        "https://openrouter.ai/api/v1/auth/key",
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=timeout,
+    )
+    if resp.status_code == 401:
+        raise RuntimeError("OpenRouter API key was rejected (401 Unauthorized).")
+    if resp.status_code >= 400:
+        raise RuntimeError(f"OpenRouter usage error ({resp.status_code}): {resp.text[:240]}")
+    payload = resp.json()
+    data = payload.get("data") if isinstance(payload, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+
+    def _num(val: Any) -> float | None:
+        if val is None or val == "":
+            return None
+        try:
+            return round(float(val), 6)
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "label": str(data.get("label") or ""),
+        "usage": _num(data.get("usage")) or 0.0,
+        "usage_daily": _num(data.get("usage_daily")),
+        "usage_weekly": _num(data.get("usage_weekly")),
+        "usage_monthly": _num(data.get("usage_monthly")),
+        "limit": _num(data.get("limit")),
+        "limit_remaining": _num(data.get("limit_remaining")),
+        "is_free_tier": bool(data.get("is_free_tier", False)),
     }
 
 
@@ -1113,6 +1160,7 @@ def stream_llm_chat(
             }
 
         with requests.post(url, headers=headers, json=payload, timeout=timeout, stream=True) as resp:
+            resp.encoding = "utf-8"
             if resp.status_code >= 400:
                 body_text = ""
                 try:
@@ -1125,10 +1173,10 @@ def stream_llm_chat(
                 return
 
             actual_model = model
-            for raw_line in resp.iter_lines(decode_unicode=True):
+            for raw_line in resp.iter_lines(decode_unicode=False):
                 if not raw_line:
                     continue
-                line = raw_line.strip()
+                line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     continue
                 data_str = line[5:].strip()

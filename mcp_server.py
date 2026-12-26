@@ -523,6 +523,7 @@ def place_paper_order(
     price: float | None = None,
     note: str = "",
     dry_run: bool = False,
+    trade_date: str | None = None,
 ) -> dict[str, Any]:
     """Place a SIMULATED CNC paper BUY or SELL order in paper_ledger.json (NEVER places a real order).
 
@@ -533,9 +534,10 @@ def place_paper_order(
         symbol: Symbol like "NIFTYBEES" or "NSE:INFY".
         side: "BUY" or "SELL".
         qty: Positive integer quantity.
-        price: Optional simulated fill price (limit test). Omit to fill at live Kite LTP.
+        price: Optional simulated fill price (limit test). Omit to fill at live Kite LTP (or historical close when trade_date is in the past).
         note: Optional journal reason/note for this trade.
         dry_run: When True, simulate & return preview only without saving to the ledger.
+        trade_date: Optional backdated trade date in YYYY-MM-DD (IST) format. Replays the ledger chronologically.
     """
     norm = paper.normalize_symbol(symbol)
     norm_side = side.upper()
@@ -544,11 +546,26 @@ def place_paper_order(
     if qty <= 0:
         raise ValueError("qty must be a positive integer.")
 
+    timestamp, is_backdated = paper.parse_trade_date(trade_date)
+
     if price is not None:
         if price <= 0:
             raise ValueError("price must be > 0.")
         fill_price = float(price)
-        price_source = "limit_sim"
+        price_source = "backdated_manual" if is_backdated else "limit_sim"
+    elif is_backdated:
+        target_day = timestamp[:10]
+        hist = get_historical_candles(norm, interval="day", days=365)
+        candles = hist.get("candles") or []
+        exact = next((c for c in candles if str(c.get("time", ""))[:10] == target_day), None)
+        if exact:
+            fill_price = float(exact["close"])
+        else:
+            prior = [c for c in candles if str(c.get("time", ""))[:10] <= target_day]
+            if not prior:
+                raise ValueError(f"No historical price found for {norm} on or before {target_day}. Pass price explicitly.")
+            fill_price = float(prior[-1]["close"])
+        price_source = "historical_close"
     else:
         fill_price = float(_safe_call(paper.fetch_ltps, [norm])[norm])
         price_source = "kite_ltp"
@@ -556,50 +573,13 @@ def place_paper_order(
     charges_detail = _safe_call(paper.fetch_charges, norm, norm_side, qty, fill_price)
     charges = round(float(charges_detail.get("total", 0.0)), 2)
     gross = round(fill_price * qty, 2)
+    net = -round(gross + charges, 2) if norm_side == "BUY" else round(gross - charges, 2)
 
     with _lock:
         ledger = _load_ledger()
-        holdings = ledger.setdefault("holdings", {})
-        if norm_side == "BUY":
-            total_cost = round(gross + charges, 2)
-            if total_cost > ledger["cash"] + 1e-6:
-                raise ValueError(
-                    f"Insufficient virtual cash. Need ₹{total_cost:,.2f} "
-                    f"(gross ₹{gross:,.2f} + charges ₹{charges:,.2f}), "
-                    f"have ₹{ledger['cash']:,.2f}."
-                )
-            existing = holdings.get(norm, {"qty": 0, "avg_price": 0.0})
-            new_qty = existing["qty"] + qty
-            new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
-            cash_after = round(ledger["cash"] - total_cost, 2)
-            realized = 0.0
-            net = -total_cost
-            if not dry_run:
-                holdings[norm] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
-                ledger["cash"] = cash_after
-        else:
-            existing = holdings.get(norm)
-            if not existing or existing["qty"] < qty:
-                owned = existing["qty"] if existing else 0
-                raise ValueError(f"Insufficient holdings for {norm}. Own {owned}, tried to sell {qty}.")
-            proceeds = round(gross - charges, 2)
-            cost_basis = existing["avg_price"] * qty
-            realized = round(gross - cost_basis - charges, 2)
-            new_qty = existing["qty"] - qty
-            new_avg = existing["avg_price"] if new_qty > 0 else 0.0
-            cash_after = round(ledger["cash"] + proceeds, 2)
-            net = proceeds
-            if not dry_run:
-                if new_qty == 0:
-                    del holdings[norm]
-                else:
-                    existing["qty"] = new_qty
-                ledger["cash"] = cash_after
-                ledger["realized_pnl"] = round(ledger["realized_pnl"] + realized, 2)
-
-        trade = {
-            "id": len(ledger["trades"]) + 1,
-            "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        trade_stub: dict[str, Any] = {
+            "id": len(ledger.get("trades", [])) + 1,
+            "timestamp": timestamp,
             "side": norm_side,
             "product": "CNC",
             "symbol": norm,
@@ -609,13 +589,29 @@ def place_paper_order(
             "gross": gross,
             "charges": charges,
             "net": net,
-            "realized_pnl": realized,
+            "realized_pnl": 0.0,
             "note": (note or "").strip(),
+            "_is_new_trade": True,
         }
+        if is_backdated:
+            trade_stub["backdated"] = True
+
+        candidate = dict(ledger)
+        candidate["trades"] = [*ledger.get("trades", []), trade_stub]
+        updated = paper.recompute_ledger(candidate)
+
+        trade: dict[str, Any] = trade_stub
+        for t in updated["trades"]:
+            if t.pop("_is_new_trade", False):
+                trade = dict(t)
+
+        pos = updated["holdings"].get(norm, {"qty": 0, "avg_price": 0.0})
+        new_qty = int(pos["qty"])
+        new_avg = float(pos["avg_price"])
+        cash_after = float(updated["cash"])
+
         if not dry_run:
-            ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
-            ledger["trades"].append(trade)
-            _save_ledger(ledger)
+            _save_ledger(updated)
 
     if dry_run:
         return {
@@ -628,7 +624,7 @@ def place_paper_order(
                 "qty_after": new_qty,
                 "avg_price_after": round(new_avg, 2),
             },
-            "cash_after": cash_after,
+            "cash_after": round(cash_after, 2),
             "charges_detail": charges_detail,
         }
 

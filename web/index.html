@@ -27,7 +27,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=18" />
+  <link rel="stylesheet" href="/styles.css?v=29" />
   <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
@@ -125,10 +125,13 @@
 
   <main class="workspace">
     <!-- LEFT: Watchlist -->
-    <aside class="panel watchlist-panel">
-      <div class="panel-header">
-        <span>Watchlist</span>
-        <span class="muted" id="wl-count">0</span>
+    <aside class="panel watchlist-panel" id="watchlist-panel">
+      <div class="panel-header wl-header">
+        <span class="wl-title">Watchlist</span>
+        <div class="wl-header-right">
+          <span class="muted" id="wl-count">0</span>
+          <button type="button" class="btn-wl-toggle" id="btn-wl-collapse" title="Collapse watchlist" aria-label="Collapse watchlist" aria-expanded="true">«</button>
+        </div>
       </div>
       <div class="wl-search-wrap" id="wl-search-wrap">
         <form class="add-symbol-form" id="add-symbol-form">
@@ -217,17 +220,6 @@
           <button type="button" class="ind-chip active" data-ind="markers" title="Show your BUY/SELL fills on chart">Fills</button>
           <button type="button" class="ind-chip ind-chip-coach" id="btn-explain-chart" title="Explain this chart in plain English">Explain</button>
         </div>
-        <div id="chart-explain-card" class="coach-explain-card hidden" aria-live="polite">
-          <div class="coach-card-head">
-            <div class="coach-card-title">
-              <span class="coach-badge">Coach</span>
-              <span id="ce-trend" class="coach-trend">—</span>
-            </div>
-            <button type="button" class="btn-mini" id="btn-explain-close" aria-label="Hide explanation">Hide</button>
-          </div>
-          <p class="coach-takeaway" id="ce-takeaway">Analyzing candles…</p>
-          <div class="coach-list" id="ce-bullets"></div>
-        </div>
         <div id="chart-container" class="chart-container"></div>
         <div id="rsi-wrap" class="rsi-wrap hidden">
           <div class="rsi-label mono">RSI (14) <b id="rsi-val">—</b> <span class="muted" style="font-weight:500;">· shown in synced lower pane</span></div>
@@ -245,6 +237,48 @@
           <button class="tab" data-tab="pending">Pending (<span id="p-count">0</span>)</button>
           <button class="tab" data-tab="history">Trade History (<span id="t-count">0</span>)</button>
           <button class="tab" data-tab="account">Account</button>
+          <button class="tab tab-coach" data-tab="explain">Explain</button>
+        </div>
+
+        <div class="tab-body hidden" id="tab-explain" aria-live="polite">
+          <div class="ce-tab-wrap" id="chart-explain-card">
+            <div class="ce-head">
+              <div class="coach-card-title">
+                <span class="coach-badge">Coach</span>
+                <span id="ce-trend" class="ce-trend-pill">—</span>
+                <span id="ce-meta" class="ce-meta mono"></span>
+              </div>
+              <div class="ce-actions">
+                <button type="button" class="btn-ce-ai" id="btn-explain-ai" title="Run deeper AI analysis using your configured LLM">AI Analysis</button>
+                <button type="button" class="coach-link-btn" id="btn-explain-ask" title="Open full Coach chat">Ask Coach</button>
+                <button type="button" class="ce-close-btn" id="btn-explain-close" aria-label="Back to Holdings" title="Back to Holdings">×</button>
+              </div>
+            </div>
+            <p class="ce-takeaway" id="ce-takeaway">Analyzing candles…</p>
+            <div class="ce-metrics hidden" id="ce-metrics"></div>
+            <div class="ce-range-wrap hidden" id="ce-range-wrap">
+              <div class="ce-range-labels mono">
+                <span>Support <b id="ce-sup">—</b></span>
+                <span class="muted">20-bar range</span>
+                <span>Resistance <b id="ce-res">—</b></span>
+              </div>
+              <div class="ce-range-track">
+                <div class="ce-range-fill" id="ce-range-fill"></div>
+                <div class="ce-range-marker" id="ce-range-marker" title="Current price position"></div>
+              </div>
+            </div>
+            <div class="ce-signals" id="ce-bullets"></div>
+            <div class="ce-ai-box hidden" id="ce-ai-box" aria-live="polite">
+              <div class="ce-ai-head">
+                <div class="coach-card-title">
+                  <span class="coach-badge">AI Analysis</span>
+                  <span class="muted mono" id="ce-ai-model" style="font-size:10.5px;"></span>
+                </div>
+                <button type="button" class="coach-link-btn" id="btn-explain-ai-settings" title="Configure LLM provider">Settings</button>
+              </div>
+              <div class="ce-ai-body cdw-md" id="ce-ai-body"></div>
+            </div>
+          </div>
         </div>
 
         <div class="tab-body" id="tab-holdings">
@@ -295,14 +329,54 @@
         </div>
 
         <div class="tab-body hidden" id="tab-history">
-          <div class="tab-toolbar">
-            <div class="tag-filter-wrap">
-              <label for="history-tag-filter" class="muted" style="font-size:11px;font-weight:600;">Tag:</label>
-              <select id="history-tag-filter" class="tag-filter-select">
-                <option value="">All tags</option>
-              </select>
+          <div class="tab-toolbar history-toolbar">
+            <div class="history-filters">
+              <div class="tag-filter-wrap">
+                <label for="history-search-filter" class="muted filter-lbl">Search:</label>
+                <input type="text" id="history-search-filter" class="tag-filter-input" placeholder="Symbol, tag, note…" autocomplete="off" />
+              </div>
+              <div class="tag-filter-wrap">
+                <label for="history-symbol-filter" class="muted filter-lbl">Symbol:</label>
+                <select id="history-symbol-filter" class="tag-filter-select">
+                  <option value="">All symbols</option>
+                </select>
+              </div>
+              <div class="tag-filter-wrap">
+                <label for="history-side-filter" class="muted filter-lbl">Side:</label>
+                <select id="history-side-filter" class="tag-filter-select">
+                  <option value="">All sides</option>
+                  <option value="BUY">BUY</option>
+                  <option value="SELL">SELL</option>
+                </select>
+              </div>
+              <div class="tag-filter-wrap">
+                <label for="history-tag-filter" class="muted filter-lbl">Tag:</label>
+                <select id="history-tag-filter" class="tag-filter-select">
+                  <option value="">All tags</option>
+                </select>
+              </div>
+              <div class="tag-filter-wrap">
+                <label for="history-backdated-filter" class="muted filter-lbl">Entry:</label>
+                <select id="history-backdated-filter" class="tag-filter-select">
+                  <option value="">All entries</option>
+                  <option value="backdated">Backdated</option>
+                  <option value="regular">Regular</option>
+                </select>
+              </div>
+              <div class="tag-filter-wrap">
+                <label for="history-from-filter" class="muted filter-lbl">From:</label>
+                <input type="date" id="history-from-filter" class="tag-filter-date" />
+              </div>
+              <div class="tag-filter-wrap">
+                <label for="history-to-filter" class="muted filter-lbl">To:</label>
+                <input type="date" id="history-to-filter" class="tag-filter-date" />
+              </div>
+              <button type="button" class="btn-mini hidden" id="history-clear-filters">Clear</button>
             </div>
-            <a class="btn-mini btn-export" href="/api/export/trades.csv" download="paper-kite-trades.csv">↓ CSV</a>
+            <div class="history-toolbar-right">
+              <span class="muted history-match-count mono" id="history-match-count"></span>
+              <a class="btn-mini btn-export" href="/api/export/trades.csv" download="paper-kite-trades.csv">↓ CSV</a>
+            </div>
           </div>
           <div class="hint hint-inline">Your trade journal — compare <b>Charges</b>, <b>Tags</b>, and <b>Notes</b> across buys and sells to learn what worked.</div>
           <div class="table-scroll">
@@ -479,6 +553,12 @@
           <button type="button" class="qty-chip" data-qty-mode="pct" data-qty-val="100">Max</button>
         </div>
 
+        <div class="field" id="order-date-field">
+          <label for="order-date">Trade Date <span class="muted" style="font-weight:400;">(optional · backdate)</span></label>
+          <input type="date" id="order-date" />
+          <div class="muted hidden" id="order-date-hint" style="font-size:11px;margin-top:4px;"></div>
+        </div>
+
         <div class="field-row">
           <div class="field">
             <label for="order-tag">Tag (optional)</label>
@@ -643,6 +723,53 @@
           <span class="wiz-step-count muted" id="wiz-step-count">Step 1 of 4</span>
           <button type="button" class="btn-submit buy" id="wiz-next">Next →</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="action-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="acm-title">
+    <div class="modal action-confirm-modal">
+      <div class="modal-header explain-modal-head">
+        <div class="coach-card-title">
+          <span class="coach-badge">Confirm Action</span>
+          <h2 id="acm-title" style="margin:0;font-size:15px;">Review Suggested Paper Trade</h2>
+        </div>
+        <button type="button" class="ce-close-btn" id="acm-close" aria-label="Close confirmation">×</button>
+      </div>
+      <div class="modal-body acm-body">
+        <div class="acm-tool-row mono">
+          <span class="acm-tool-pill">TOOL: POST /api/order</span>
+          <span class="acm-safe-pill">PAPER TRADING ONLY · ₹0 REAL MONEY</span>
+        </div>
+        <p class="muted" id="acm-reason" style="margin:0;font-size:12px;line-height:1.45;"></p>
+        <div class="acm-grid">
+          <div class="acm-kv"><span class="s-label">Symbol</span><strong id="acm-symbol" class="mono">—</strong></div>
+          <div class="acm-kv"><span class="s-label">Side</span><strong id="acm-side">—</strong></div>
+          <div class="acm-kv"><span class="s-label">Order Type</span><strong id="acm-type" class="mono">—</strong></div>
+          <div class="acm-kv">
+            <label for="acm-qty" class="s-label">Quantity</label>
+            <input type="number" id="acm-qty" min="1" step="1" class="acm-input mono" />
+          </div>
+          <div class="acm-kv">
+            <label for="acm-price" class="s-label" id="acm-price-label">Price (₹)</label>
+            <input type="number" id="acm-price" step="0.05" min="0.05" class="acm-input mono" />
+          </div>
+          <div class="acm-kv"><span class="s-label">Tag</span><strong id="acm-tag" class="mono">coach</strong></div>
+        </div>
+        <div class="field" style="margin-top:4px;">
+          <label for="acm-note" class="s-label">Journal Note</label>
+          <input type="text" id="acm-note" class="acm-input" placeholder="Optional journal note" />
+        </div>
+        <div class="estimate-box mono acm-est">
+          <div class="est-row"><span>Order Value</span><span id="acm-gross">₹0.00</span></div>
+          <div class="est-row"><span>Est. Charges (STT/GST/Stamp)</span><span id="acm-charges">₹0.00</span></div>
+          <div class="est-row total"><span id="acm-total-label">Total Debit</span><span id="acm-total">₹0.00</span></div>
+        </div>
+        <div class="toast hidden" id="acm-toast"></div>
+      </div>
+      <div class="acm-footer">
+        <button type="button" class="btn-ghost" id="acm-cancel">Cancel</button>
+        <button type="button" class="btn-submit buy" id="acm-confirm">Confirm &amp; Execute</button>
       </div>
     </div>
   </div>
@@ -928,6 +1055,39 @@
             </div>
             <div class="llm-discover-box hidden" id="ccfg-discover-box"></div>
           </div>
+
+          <div class="s-section" id="ccfg-or-usage-section">
+            <div class="s-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>OpenRouter Key Usage &amp; Cost</span>
+              <div style="display:inline-flex;align-items:center;gap:8px;">
+                <span class="s-pill off hidden" id="ccfg-or-tier">Free tier</span>
+                <button type="button" class="btn-mini" id="ccfg-or-refresh">↻ Refresh</button>
+              </div>
+            </div>
+            <div class="s-grid" style="margin-top:8px;">
+              <div class="s-card">
+                <div class="s-label">Total Spend</div>
+                <div class="s-val mono" id="ccfg-or-total">—</div>
+                <div class="s-sub mono" id="ccfg-or-label">Key: —</div>
+              </div>
+              <div class="s-card">
+                <div class="s-label">Today</div>
+                <div class="s-val mono" id="ccfg-or-daily">—</div>
+                <div class="s-sub">Daily usage (UTC)</div>
+              </div>
+              <div class="s-card">
+                <div class="s-label">This Month</div>
+                <div class="s-val mono" id="ccfg-or-monthly">—</div>
+                <div class="s-sub mono" id="ccfg-or-weekly">Weekly: —</div>
+              </div>
+              <div class="s-card">
+                <div class="s-label">Limit Remaining</div>
+                <div class="s-val mono" id="ccfg-or-remaining">—</div>
+                <div class="s-sub mono" id="ccfg-or-limit">Cap: —</div>
+              </div>
+            </div>
+            <div class="s-sub" id="ccfg-or-status" style="margin-top:8px;">Click Refresh to fetch live OpenRouter spend for your configured key.</div>
+          </div>
         </section>
 
         <!-- TAB: MCP Server -->
@@ -1157,7 +1317,7 @@
       <button type="button" class="cdw-chip" data-prompt="Review my current paper portfolio: biggest risk, cash balance, and fee drag.">Review portfolio</button>
       <button type="button" class="cdw-chip" data-prompt="Explain the active chart trend, RSI, volume, and key levels in plain English.">Explain chart</button>
       <button type="button" class="cdw-chip" data-prompt="Walk me through checking my current order ticket before placing a paper trade.">Check order</button>
-      <button type="button" class="cdw-chip" data-prompt="Why do ETFs like NIFTYBEES have much lower STT than individual NSE stocks?">ETF vs stock fees</button>
+      <button type="button" class="cdw-chip" data-prompt="Why do ETFs like NIFTYBEES have much lower STT than individual NSE stocks?">ETF fees</button>
     </div>
 
     <div class="cdw-messages" id="cdw-messages">
@@ -1170,18 +1330,18 @@
       <div class="cdw-ctx-bar">
         <label class="cdw-ctx-toggle">
           <input type="checkbox" id="cdw-include-ctx" checked />
-          <span>Include portfolio &amp; chart context</span>
+          <span>Include live context</span>
         </label>
-        <button type="button" class="coach-link-btn" id="cdw-inspect-ctx">Inspect context</button>
+        <button type="button" class="coach-link-btn" id="cdw-inspect-ctx">Inspect JSON</button>
       </div>
       <pre class="cdw-ctx-pre code-mono hidden" id="cdw-ctx-pre"></pre>
       <form class="cdw-form" id="cdw-form">
-        <textarea id="cdw-input" rows="2" placeholder="Ask a question… (Enter to send, Shift+Enter for newline)"></textarea>
+        <textarea id="cdw-input" rows="1" placeholder="Ask about your portfolio or chart…"></textarea>
         <button type="submit" class="btn-submit buy cdw-send" id="cdw-send">Send</button>
       </form>
     </div>
   </aside>
 
-  <script src="/app.js?v=18"></script>
+  <script src="/app.js?v=30"></script>
 </body>
 </html>

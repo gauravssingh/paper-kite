@@ -25,6 +25,7 @@ import config
 config.load_all_env()
 LEDGER_PATH = config.resolve_ledger_path()
 DEFAULT_CASH = 100_000.0
+IST_TZ = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 _AUTH_ERROR_MARKERS = (
     "incorrect `api_key`",
@@ -174,6 +175,128 @@ def fmt_inr(value: float) -> str:
     return f"{sign}₹{abs(value):,.2f}"
 
 
+def parse_trade_date(raw: str | None) -> tuple[str, bool]:
+    """Parse an optional trade date (YYYY-MM-DD or ISO timestamp).
+
+    Returns (iso_timestamp_ist, is_backdated). Rejects future dates.
+    """
+    now_ist = dt.datetime.now(IST_TZ)
+    if raw is None or str(raw).strip() == "":
+        return now_ist.isoformat(timespec="seconds"), False
+
+    text = str(raw).strip()
+    if len(text) == 10:
+        try:
+            d = dt.date.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid trade date '{text}'. Use YYYY-MM-DD format.") from exc
+        if d > now_ist.date():
+            raise ValueError(f"Trade date '{text}' cannot be in the future (today is {now_ist.date().isoformat()}).")
+        is_backdated = d < now_ist.date()
+        ts = dt.datetime(d.year, d.month, d.day, 15, 30, 0, tzinfo=IST_TZ) if is_backdated else now_ist
+        return ts.isoformat(timespec="seconds"), is_backdated
+
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid trade timestamp '{text}'. Use YYYY-MM-DD or ISO-8601 format.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=IST_TZ)
+    else:
+        parsed = parsed.astimezone(IST_TZ)
+    if parsed.date() > now_ist.date():
+        raise ValueError(f"Trade date '{parsed.date().isoformat()}' cannot be in the future.")
+    return parsed.isoformat(timespec="seconds"), parsed.date() < now_ist.date()
+
+
+def recompute_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
+    """Chronologically replay all trades from starting_cash.
+
+    Sorts trades by (timestamp, original_index), validates sufficient cash and
+    holdings at each step, and recalculates cash, holdings, avg_price,
+    realized_pnl, total_charges, and sequential trade IDs.
+    """
+    starting_cash = round(float(ledger.get("starting_cash", DEFAULT_CASH)), 2)
+    raw_trades = list(ledger.get("trades", []))
+    indexed = sorted(
+        enumerate(raw_trades),
+        key=lambda pair: (str(pair[1].get("timestamp", "")), pair[0]),
+    )
+
+    cash = starting_cash
+    realized_total = 0.0
+    charges_total = 0.0
+    holdings: dict[str, dict[str, Any]] = {}
+    replayed: list[dict[str, Any]] = []
+
+    for new_id, (_orig_idx, orig_trade) in enumerate(indexed, start=1):
+        t = dict(orig_trade)
+        sym = normalize_symbol(str(t["symbol"]))
+        side = str(t["side"]).upper()
+        qty = int(t["qty"])
+        price = float(t["price"])
+        gross = round(float(t.get("gross", price * qty)), 2)
+        charges = round(float(t.get("charges", 0.0)), 2)
+        ts_label = str(t.get("timestamp", ""))[:10] or "unknown date"
+
+        if side == "BUY":
+            total_cost = round(gross + charges, 2)
+            if total_cost > cash + 1e-6:
+                raise ValueError(
+                    f"Insufficient virtual cash on {ts_label} for {sym}. "
+                    f"Need {fmt_inr(total_cost)} (gross {fmt_inr(gross)} + charges {fmt_inr(charges)}), "
+                    f"have {fmt_inr(cash)}."
+                )
+            existing = holdings.get(sym, {"qty": 0, "avg_price": 0.0})
+            new_qty = existing["qty"] + qty
+            new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
+            holdings[sym] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
+            cash = round(cash - total_cost, 2)
+            net = -total_cost
+            realized = 0.0
+        elif side == "SELL":
+            existing = holdings.get(sym)
+            if not existing or existing["qty"] < qty:
+                owned = existing["qty"] if existing else 0
+                raise ValueError(
+                    f"Insufficient holdings for {sym} on {ts_label}. Own {owned}, tried to sell {qty}."
+                )
+            proceeds = round(gross - charges, 2)
+            cost_basis = existing["avg_price"] * qty
+            realized = round(gross - cost_basis - charges, 2)
+            remaining = existing["qty"] - qty
+            if remaining == 0:
+                del holdings[sym]
+            else:
+                existing["qty"] = remaining
+            cash = round(cash + proceeds, 2)
+            realized_total = round(realized_total + realized, 2)
+            net = proceeds
+        else:
+            raise ValueError(f"Unsupported trade side '{side}'.")
+
+        charges_total = round(charges_total + charges, 2)
+        t["id"] = new_id
+        t["symbol"] = sym
+        t["side"] = side
+        t["qty"] = qty
+        t["price"] = round(price, 2)
+        t["gross"] = gross
+        t["charges"] = charges
+        t["net"] = net
+        t["realized_pnl"] = realized
+        replayed.append(t)
+
+    updated = dict(ledger)
+    updated["starting_cash"] = starting_cash
+    updated["cash"] = cash
+    updated["realized_pnl"] = realized_total
+    updated["total_charges"] = charges_total
+    updated["holdings"] = holdings
+    updated["trades"] = replayed
+    return updated
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     if LEDGER_PATH.exists() and not args.force:
         sys.exit(
@@ -222,13 +345,17 @@ def cmd_buy(args: argparse.Namespace) -> None:
     if args.qty <= 0:
         sys.exit("error: quantity must be a positive integer.")
     sym = normalize_symbol(args.symbol)
+    try:
+        timestamp, is_backdated = parse_trade_date(getattr(args, "date", None))
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
     ledger = load_ledger()
 
     if args.price is not None:
         if args.price <= 0:
             sys.exit("error: price must be > 0.")
         price = float(args.price)
-        price_source = "manual"
+        price_source = "backdated_manual" if is_backdated else "manual"
     else:
         price = fetch_ltps([sym])[sym]
         price_source = "kite_ltp"
@@ -238,24 +365,9 @@ def cmd_buy(args: argparse.Namespace) -> None:
     charges = round(float(charges_detail.get("total", 0.0)), 2)
     total_cost = round(gross + charges, 2)
 
-    if total_cost > ledger["cash"] + 1e-6:
-        sys.exit(
-            f"error: insufficient virtual cash. Need {fmt_inr(total_cost)} "
-            f"(gross {fmt_inr(gross)} + charges {fmt_inr(charges)}), "
-            f"have {fmt_inr(ledger['cash'])}."
-        )
-
-    holdings = ledger["holdings"]
-    existing = holdings.get(sym, {"qty": 0, "avg_price": 0.0})
-    new_qty = existing["qty"] + args.qty
-    new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
-    holdings[sym] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
-
-    ledger["cash"] = round(ledger["cash"] - total_cost, 2)
-    ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
     trade = {
         "id": len(ledger["trades"]) + 1,
-        "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "timestamp": timestamp,
         "side": "BUY",
         "product": "CNC",
         "symbol": sym,
@@ -268,10 +380,19 @@ def cmd_buy(args: argparse.Namespace) -> None:
         "realized_pnl": 0.0,
         "note": args.note or "",
     }
-    ledger["trades"].append(trade)
+    if is_backdated:
+        trade["backdated"] = True
+
+    candidate = dict(ledger)
+    candidate["trades"] = [*ledger.get("trades", []), trade]
+    try:
+        ledger = recompute_ledger(candidate)
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
     save_ledger(ledger)
 
-    print(f"PAPER BUY  {args.qty} x {sym} @ {fmt_inr(price)} ({price_source})")
+    bd_tag = f" [BACKDATED {timestamp[:10]}]" if is_backdated else ""
+    print(f"PAPER BUY  {args.qty} x {sym} @ {fmt_inr(price)} ({price_source}){bd_tag}")
     print(f"  Gross:   {fmt_inr(gross)}")
     print(f"  Charges: {fmt_inr(charges)} (Zerodha CNC estimate)")
     print(f"  Total:   {fmt_inr(total_cost)}")
@@ -282,18 +403,17 @@ def cmd_sell(args: argparse.Namespace) -> None:
     if args.qty <= 0:
         sys.exit("error: quantity must be a positive integer.")
     sym = normalize_symbol(args.symbol)
+    try:
+        timestamp, is_backdated = parse_trade_date(getattr(args, "date", None))
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
     ledger = load_ledger()
-    holdings = ledger["holdings"]
-    existing = holdings.get(sym)
-    if not existing or existing["qty"] < args.qty:
-        owned = existing["qty"] if existing else 0
-        sys.exit(f"error: insufficient holdings for {sym}. Own {owned}, tried to sell {args.qty}.")
 
     if args.price is not None:
         if args.price <= 0:
             sys.exit("error: price must be > 0.")
         price = float(args.price)
-        price_source = "manual"
+        price_source = "backdated_manual" if is_backdated else "manual"
     else:
         price = fetch_ltps([sym])[sym]
         price_source = "kite_ltp"
@@ -303,22 +423,9 @@ def cmd_sell(args: argparse.Namespace) -> None:
     charges = round(float(charges_detail.get("total", 0.0)), 2)
     proceeds = round(gross - charges, 2)
 
-    cost_basis = existing["avg_price"] * args.qty
-    realized = round(gross - cost_basis - charges, 2)
-
-    remaining = existing["qty"] - args.qty
-    if remaining == 0:
-        del holdings[sym]
-    else:
-        existing["qty"] = remaining
-
-    ledger["cash"] = round(ledger["cash"] + proceeds, 2)
-    ledger["realized_pnl"] = round(ledger["realized_pnl"] + realized, 2)
-    ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
-
     trade = {
         "id": len(ledger["trades"]) + 1,
-        "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "timestamp": timestamp,
         "side": "SELL",
         "product": "CNC",
         "symbol": sym,
@@ -328,13 +435,26 @@ def cmd_sell(args: argparse.Namespace) -> None:
         "gross": gross,
         "charges": charges,
         "net": proceeds,
-        "realized_pnl": realized,
+        "realized_pnl": 0.0,
         "note": args.note or "",
     }
-    ledger["trades"].append(trade)
+    if is_backdated:
+        trade["backdated"] = True
+
+    candidate = dict(ledger)
+    candidate["trades"] = [*ledger.get("trades", []), trade]
+    try:
+        ledger = recompute_ledger(candidate)
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
     save_ledger(ledger)
 
-    print(f"PAPER SELL {args.qty} x {sym} @ {fmt_inr(price)} ({price_source})")
+    realized = next(
+        (t["realized_pnl"] for t in ledger["trades"] if t["timestamp"] == timestamp and t["symbol"] == sym and t["side"] == "SELL" and t["qty"] == args.qty),
+        0.0,
+    )
+    bd_tag = f" [BACKDATED {timestamp[:10]}]" if is_backdated else ""
+    print(f"PAPER SELL {args.qty} x {sym} @ {fmt_inr(price)} ({price_source}){bd_tag}")
     print(f"  Gross:        {fmt_inr(gross)}")
     print(f"  Charges:      {fmt_inr(charges)} (Zerodha CNC estimate)")
     print(f"  Net proceeds: {fmt_inr(proceeds)}")
@@ -431,6 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_buy.add_argument("symbol", help="Symbol like INFY or NSE:NIFTYBEES")
     p_buy.add_argument("qty", type=int, help="Quantity of shares/units")
     p_buy.add_argument("--price", type=float, help="Override fill price (defaults to live kite LTP)")
+    p_buy.add_argument("--date", help="Optional backdated trade date (YYYY-MM-DD, IST)")
     p_buy.add_argument("--note", help="Optional reason/note for the trade journal")
     p_buy.set_defaults(func=cmd_buy)
 
@@ -438,6 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sell.add_argument("symbol", help="Symbol like INFY or NSE:NIFTYBEES")
     p_sell.add_argument("qty", type=int, help="Quantity of shares/units")
     p_sell.add_argument("--price", type=float, help="Override fill price (defaults to live kite LTP)")
+    p_sell.add_argument("--date", help="Optional backdated trade date (YYYY-MM-DD, IST)")
     p_sell.add_argument("--note", help="Optional reason/note for the trade journal")
     p_sell.set_defaults(func=cmd_sell)
 

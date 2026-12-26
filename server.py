@@ -786,12 +786,56 @@ def build_state_payload() -> dict[str, Any]:
     }
 
 
+def resolve_historical_price(symbol: str, trade_date: str) -> dict[str, Any]:
+    """Look up the daily closing price for a symbol on (or just before) trade_date (YYYY-MM-DD)."""
+    norm = paper.normalize_symbol(symbol)
+    ts_iso, is_backdated = paper.parse_trade_date(trade_date)
+    target_day = ts_iso[:10]
+    candles = get_candles_cached(norm, "day")
+    if not candles:
+        raise ValueError(f"No historical candles available for {norm}.")
+
+    # Prefer exact day match, otherwise nearest prior trading day (handles weekends/holidays)
+    exact = next((c for c in candles if str(c.get("time", ""))[:10] == target_day), None)
+    if exact:
+        matched = exact
+        exact_match = True
+    else:
+        prior = [c for c in candles if str(c.get("time", ""))[:10] <= target_day]
+        if not prior:
+            earliest = str(candles[0].get("time", ""))[:10]
+            raise ValueError(
+                f"No historical price for {norm} on or before {target_day} "
+                f"(earliest cached candle: {earliest}). Enter a custom price manually."
+            )
+        matched = prior[-1]
+        exact_match = False
+
+    return {
+        "symbol": norm,
+        "requested_date": target_day,
+        "candle_date": str(matched["time"])[:10],
+        "exact_match": exact_match,
+        "is_backdated": is_backdated,
+        "close": round(float(matched["close"]), 2),
+        "open": round(float(matched["open"]), 2),
+        "high": round(float(matched["high"]), 2),
+        "low": round(float(matched["low"]), 2),
+    }
+
+
 def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     sym = paper.normalize_symbol(str(payload.get("symbol", "")))
     side = str(payload.get("side", "")).upper()
     order_type = str(payload.get("order_type", "") or "").upper()
     note = str(payload.get("note", "") or "").strip()
     tag = _normalize_tag(payload.get("tag", ""))
+    raw_trade_date = payload.get("trade_date")
+    if raw_trade_date is None or str(raw_trade_date).strip() == "":
+        raw_trade_date = payload.get("date")
+    timestamp, is_backdated = paper.parse_trade_date(
+        str(raw_trade_date).strip() if raw_trade_date is not None and str(raw_trade_date).strip() != "" else None
+    )
     try:
         qty = int(payload.get("qty", 0))
     except (TypeError, ValueError):
@@ -805,6 +849,8 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
 
     # Queue pending LIMIT or SL order if requested
     if order_type in {"LIMIT", "SL"}:
+        if is_backdated:
+            raise ValueError(f"Backdated trade dates cannot be used with pending {order_type} orders.")
         if raw_price is None or str(raw_price).strip() == "":
             raise ValueError(f"Target price is required for {order_type} orders.")
         target = float(raw_price)
@@ -838,7 +884,12 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         price = float(raw_price)
         if price <= 0:
             raise ValueError("Price must be greater than 0.")
-        price_source = str(payload.get("_price_source") or "limit_sim")
+        default_src = "backdated_manual" if is_backdated else "limit_sim"
+        price_source = str(payload.get("_price_source") or default_src)
+    elif is_backdated:
+        hist = resolve_historical_price(sym, timestamp[:10])
+        price = float(hist["close"])
+        price_source = "historical_close"
     else:
         quotes = get_quotes_cached([sym])
         q = quotes.get(sym)
@@ -854,41 +905,9 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
 
     with _lock:
         ledger = paper.load_ledger()
-        holdings = ledger.setdefault("holdings", {})
-        if side == "BUY":
-            total_cost = round(gross + charges, 2)
-            if total_cost > ledger["cash"] + 1e-6:
-                raise ValueError(
-                    f"Insufficient virtual cash. Need ₹{total_cost:,.2f}, have ₹{ledger['cash']:,.2f}."
-                )
-            existing = holdings.get(sym, {"qty": 0, "avg_price": 0.0})
-            new_qty = existing["qty"] + qty
-            new_avg = ((existing["qty"] * existing["avg_price"]) + gross) / new_qty
-            holdings[sym] = {"qty": new_qty, "avg_price": round(new_avg, 4)}
-            ledger["cash"] = round(ledger["cash"] - total_cost, 2)
-            realized = 0.0
-            net = -total_cost
-        else:
-            existing = holdings.get(sym)
-            if not existing or existing["qty"] < qty:
-                owned = existing["qty"] if existing else 0
-                raise ValueError(f"Insufficient holdings for {sym}. Own {owned}, tried to sell {qty}.")
-            proceeds = round(gross - charges, 2)
-            cost_basis = existing["avg_price"] * qty
-            realized = round(gross - cost_basis - charges, 2)
-            remaining = existing["qty"] - qty
-            if remaining == 0:
-                del holdings[sym]
-            else:
-                existing["qty"] = remaining
-            ledger["cash"] = round(ledger["cash"] + proceeds, 2)
-            ledger["realized_pnl"] = round(ledger["realized_pnl"] + realized, 2)
-            net = proceeds
-
-        ledger["total_charges"] = round(ledger["total_charges"] + charges, 2)
-        trade = {
-            "id": len(ledger["trades"]) + 1,
-            "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        trade_stub: dict[str, Any] = {
+            "id": len(ledger.get("trades", [])) + 1,
+            "timestamp": timestamp,
             "side": side,
             "product": "CNC",
             "symbol": sym,
@@ -898,14 +917,27 @@ def execute_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
             "gross": gross,
             "charges": charges,
             "stt": stt,
-            "net": net,
-            "realized_pnl": realized,
+            "net": -round(gross + charges, 2) if side == "BUY" else round(gross - charges, 2),
+            "realized_pnl": 0.0,
             "tag": tag,
             "note": note,
+            "_is_new_trade": True,
         }
-        ledger["trades"].append(trade)
-        paper.save_ledger(ledger)
-    return {"trade": trade, "charges_detail": charges_detail}
+        if is_backdated:
+            trade_stub["backdated"] = True
+
+        candidate = dict(ledger)
+        candidate["trades"] = [*ledger.get("trades", []), trade_stub]
+        updated = paper.recompute_ledger(candidate)
+
+        created_trade = None
+        for t in updated["trades"]:
+            if t.pop("_is_new_trade", False):
+                created_trade = dict(t)
+        paper.save_ledger(updated)
+    if is_backdated:
+        _benchmark_cache.clear()
+    return {"trade": created_trade or trade_stub, "charges_detail": charges_detail}
 
 
 def _read_coach_env() -> dict[str, str]:
@@ -1682,6 +1714,38 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/settings/status":
                 self._send_json(200, build_settings_status())
                 return
+            if path == "/api/settings/coach/usage":
+                env = _read_coach_env()
+                api_key = _get_coach_api_key("openrouter", env)
+                if not api_key:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": False,
+                            "configured": False,
+                            "provider": "openrouter",
+                            "error": "No OpenRouter API key configured.",
+                        },
+                    )
+                    return
+                try:
+                    usage = coach.fetch_openrouter_key_usage(api_key)
+                except Exception as exc:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": False,
+                            "configured": True,
+                            "provider": "openrouter",
+                            "error": str(exc),
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {"ok": True, "configured": True, "provider": "openrouter", **usage},
+                )
+                return
             if path == "/api/coach/config":
                 self._send_json(200, {"config": get_coach_config()})
                 return
@@ -1725,6 +1789,13 @@ class Handler(BaseHTTPRequestHandler):
                 raw_syms = qs.get("symbols", [""])[0]
                 syms = [s for s in raw_syms.split(",") if s.strip()]
                 self._send_json(200, get_quotes_cached(syms))
+                return
+            if path == "/api/historical-price":
+                sym = qs.get("symbol", [""])[0]
+                trade_date = qs.get("date", [""])[0]
+                if not sym or not trade_date:
+                    raise ValueError("Both 'symbol' and 'date' query parameters are required.")
+                self._send_json(200, resolve_historical_price(sym, trade_date))
                 return
             if path == "/api/candles":
                 sym = qs.get("symbol", ["NSE:NIFTYBEES"])[0]

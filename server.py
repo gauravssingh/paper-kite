@@ -37,6 +37,7 @@ import auth
 import coach
 import config
 import doctor
+import kite_connect
 import paper
 import providers
 import setup_wizard
@@ -1230,6 +1231,7 @@ def build_settings_status() -> dict[str, Any]:
             "session_ttl_seconds": oidc_cfg.session_ttl_seconds,
             "env_file_exists": oidc.DEFAULT_ENV_FILE.exists(),
         },
+        "kite_connect": kite_connect.get_status(verify=False),
         "system": {
             "python_version": platform.python_version(),
             "platform": platform.platform(),
@@ -1753,6 +1755,60 @@ class Handler(BaseHTTPRequestHandler):
                         self._redirect(f"/login?next={quote(oidc.sanitize_next_url(next_target), safe='')}", code=302)
                     return
 
+            if path == "/callback":
+                status_param = (qs.get("status", [""])[0] or "").strip().lower()
+                request_token = (qs.get("request_token", [""])[0] or "").strip()
+                if status_param == "error" or not request_token:
+                    err_text = (qs.get("message", [""])[0] or "Missing request_token from Zerodha redirect.").strip()
+                    page = (
+                        "<!doctype html><html><head><meta charset='utf-8'><title>Kite Connect Login Failed</title>"
+                        "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:48px;text-align:center}"
+                        ".card{max-width:460px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}"
+                        "a{color:#38bdf8;text-decoration:none}</style></head><body><div class='card'>"
+                        "<h2>Kite Connect Login Failed</h2>"
+                        f"<p>{html.escape(err_text)}</p>"
+                        "<p><a href='/'>← Back to paper-kite</a></p></div></body></html>"
+                    )
+                    self._send_html(400, page.encode("utf-8"))
+                    return
+                try:
+                    ex = kite_connect.exchange_request_token(request_token)
+                    verified = kite_connect.verify_session()
+                except Exception as exc:
+                    page = (
+                        "<!doctype html><html><head><meta charset='utf-8'><title>Kite Connect Error</title>"
+                        "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:48px;text-align:center}"
+                        ".card{max-width:460px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}"
+                        "a{color:#38bdf8;text-decoration:none}</style></head><body><div class='card'>"
+                        "<h2>Kite Connect Token Exchange Failed</h2>"
+                        f"<p>{html.escape(str(exc))}</p>"
+                        "<p><a href='/'>← Back to paper-kite</a></p></div></body></html>"
+                    )
+                    self._send_html(502, page.encode("utf-8"))
+                    return
+                user_label = html.escape(
+                    f"{verified.get('user_name') or ex.get('user_name') or ''} ({verified.get('user_id') or ex.get('user_id') or ''})".strip()
+                )
+                margin_line = (
+                    f"<p>Equity net margin: <strong>₹{float(verified.get('equity_net_margin') or 0):,.2f}</strong></p>"
+                    if verified.get("ok")
+                    else f"<p>Session saved, verification warning: {html.escape(str(verified.get('error') or ''))}</p>"
+                )
+                page = (
+                    "<!doctype html><html><head><meta charset='utf-8'><title>Kite Connect Connected</title>"
+                    "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:48px;text-align:center}"
+                    ".card{max-width:460px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}"
+                    ".ok{color:#4ade80}a{color:#38bdf8;text-decoration:none}</style></head><body><div class='card'>"
+                    "<h2 class='ok'>✓ Kite Connect Session Active</h2>"
+                    f"<p>{user_label}</p>{margin_line}"
+                    "<p><a href='/'>← Back to paper-kite</a></p></div></body></html>"
+                )
+                self._send_html(200, page.encode("utf-8"))
+                return
+            if path == "/api/kite-connect/status":
+                verify_flag = (qs.get("verify", ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+                self._send_json(200, kite_connect.get_status(verify=verify_flag))
+                return
             if path == "/api/me":
                 session = self._current_session()
                 with _lock:
@@ -2271,6 +2327,25 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                     {"ok": True, "trades": len(restored.get("trades", [])), "backup": backup_name},
                 )
+                return
+            if path == "/api/kite-connect/login":
+                raw_token = str(body.get("request_token") or body.get("url") or "").strip()
+                if not raw_token:
+                    self._send_json(400, {"error": "Provide request_token or redirect URL."})
+                    return
+                try:
+                    kite_connect.exchange_request_token(raw_token)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(502, {"error": str(exc)})
+                    return
+                self._send_json(200, kite_connect.get_status(verify=True))
+                return
+            if path == "/api/kite-connect/logout":
+                deleted = kite_connect.clear_session()
+                self._send_json(200, {"ok": True, "deleted": deleted, "status": kite_connect.get_status(verify=False)})
                 return
             if path == "/api/setup/complete":
                 name = str(body.get("name") or "").strip()[:60]

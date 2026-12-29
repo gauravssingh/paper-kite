@@ -2879,6 +2879,9 @@ function renderSettings(d) {
   $("sa-ttl").textContent = `${Math.round(Number(a.session_ttl_seconds || 0) / 86400)} days`;
   $("sa-env-exists").textContent = a.env_file_exists ? "oidc.env found (mode 0600)" : "oidc.env not found";
 
+  // Kite Connect API Session
+  renderKiteConnectStatus(d.kite_connect || {});
+
   // System
   const sy = d.system;
   $("sy-python").textContent = `Python ${sy.python_version}`;
@@ -3012,6 +3015,62 @@ async function fetchOpenRouterUsage() {
 }
 
 $("ccfg-or-refresh")?.addEventListener("click", fetchOpenRouterUsage);
+
+function renderKiteConnectStatus(kc) {
+  const statusEl = $("skc-status");
+  if (!statusEl) return;
+  if (!kc.configured) {
+    statusEl.textContent = "Not configured";
+  } else if (!kc.session_present) {
+    statusEl.textContent = "Disconnected";
+  } else if (kc.verified === true) {
+    statusEl.textContent = "Active (verified)";
+  } else if (kc.verified === false) {
+    statusEl.textContent = "Expired / Error";
+  } else {
+    statusEl.textContent = "Session saved";
+  }
+  const userLabel = [kc.user_name, kc.user_id ? `(${kc.user_id})` : ""].filter(Boolean).join(" ");
+  $("skc-user").textContent = userLabel || (kc.configured ? "Click Connect Kite API to log in" : (kc.env_file_path || "Missing ~/.config/kite-connect/.env"));
+  $("skc-margin").textContent =
+    typeof kc.equity_net_margin === "number" ? `₹${kc.equity_net_margin.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—";
+  $("skc-login-time").textContent = kc.login_time ? `Login: ${kc.login_time}` : (kc.verify_error || "Not verified yet");
+  $("skc-meta").textContent = `Redirect URL: ${kc.redirect_url || "http://localhost:8795/callback"}`;
+  const connectBtn = $("skc-connect-btn");
+  if (connectBtn) {
+    if (kc.login_url) {
+      connectBtn.href = kc.login_url;
+      connectBtn.classList.remove("hidden");
+    } else {
+      connectBtn.href = "#";
+      connectBtn.classList.add("hidden");
+    }
+  }
+}
+
+$("skc-verify-btn")?.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/kite-connect/status?verify=1");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Failed to verify Kite Connect session");
+    renderKiteConnectStatus(data);
+    showSettingsToast(data.verified ? "Kite Connect session verified." : (data.verify_error || "No active Kite Connect session."), Boolean(data.verified));
+  } catch (err) {
+    showSettingsToast(err.message, false);
+  }
+});
+
+$("skc-logout-btn")?.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/kite-connect/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Failed to disconnect Kite Connect session");
+    renderKiteConnectStatus(data.status || {});
+    showSettingsToast("Kite Connect session cleared.", true);
+  } catch (err) {
+    showSettingsToast(err.message, false);
+  }
+});
 
 if (btnSettings) btnSettings.addEventListener("click", () => openSettingsModal("general"));
 if (pmSettings) pmSettings.addEventListener("click", () => openSettingsModal("mcp"));

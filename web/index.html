@@ -1233,6 +1233,33 @@
               <div class="s-sub" id="sa-env-exists">—</div>
             </div>
           </div>
+
+          <div class="s-section" style="margin-top:16px;">
+            <div class="s-section-title">Kite Connect API Session</div>
+            <div class="s-grid">
+              <div class="s-card">
+                <div class="s-label">Status</div>
+                <div class="s-val" id="skc-status">—</div>
+                <div class="s-sub" id="skc-user">—</div>
+              </div>
+              <div class="s-card">
+                <div class="s-label">Equity Net Margin</div>
+                <div class="s-val mono" id="skc-margin">—</div>
+                <div class="s-sub" id="skc-login-time">—</div>
+              </div>
+            </div>
+            <div class="s-pref-row" style="margin-top:10px;">
+              <div>
+                <div class="s-pref-name">Daily OAuth Session</div>
+                <div class="s-sub" id="skc-meta">Redirect URL: http://localhost:8795/callback</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <a class="btn-ghost" id="skc-connect-btn" href="#" target="_blank" rel="noopener" style="text-decoration:none;display:inline-flex;align-items:center;">Connect Kite API</a>
+                <button type="button" class="btn-ghost" id="skc-verify-btn">Verify Session</button>
+                <button type="button" class="btn-ghost" id="skc-logout-btn">Disconnect</button>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- TAB: System -->
